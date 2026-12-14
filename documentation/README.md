@@ -18,32 +18,33 @@ Copyright (c) 2019 - 2026 Oduvaldo Pavan Junior ( ducasp@ gmail.com ) All rights
       3. [Query](#cquery)
       4. [Get Version](#cgetver)
       5. [Get Board](#cgetboard)
-      6. [Retry Transmission](#cretry)
-      7. [Scan Available Access Points](#cscans)
-      8. [Scan Available Access Points Results](#cscanr)
-      9. [Connect to Access Point](#cconnectap)
-      10. [Get Access Point Status](#cgetapsts)
-      11. [Update Firmware Over the Air](#cotafwupdt)
-      12. [Update Certificates Over the Air](#cotacertupdt)
-      13. [Start Local Firmware Update](#clocalfwupdt)
-      14. [Start Local Certificate Update](#clocalcertupdt)
-      15. [Write Block](#clocalwriteblock)
-      16. [Finish Local Update](#clocalfinish)
-      17. [Initialize Certificates](#cinitcerts)
-      18. [Disable Nagle Algorithm](#cnagledis)
-      19. [Enable Nagle Algorithm](#cnagleen)
-      20. [Set Radio Off Time-Out](#cradiotimeout)
-      21. [Disable Radio](#cradiodisable)
-      22. [Get Settings](#cgetset)
-      23. [Get Auto Clock Settings](#cgetaclkset)
-      24. [Set Auto Clock Settings](#csetaclkset)
-      25. [Get Date and Time](#cgetdate)
-      26. [Hold Connection](#choldconn)
-      27. [Release Connection](#creleaseconn)
-      28. [Turn Wi-Fi Off](#cturnwifioff)
-      29. [Turn RS232 Off](#cturnrs232off)
-       30. [Clear AP from memory](#cclearap)
-       31. [Device Health](#cdevhealth)
+      6. [File Board (ESP32 only)](#cfileboard)
+      7. [Set Baud Rate (ESP32 only)](#csetbaud)
+      8. [Retry Transmission](#cretry)
+      9. [Scan Available Access Points](#cscans)
+      10. [Scan Available Access Points Results](#cscanr)
+      11. [Connect to Access Point](#cconnectap)
+      12. [Get Access Point Status](#cgetapsts)
+      13. [Update Firmware Over the Air](#cotafwupdt)
+      14. [Update Certificates Over the Air](#cotacertupdt)
+      15. [Start Local Firmware Update](#clocalfwupdt)
+      16. [Start Local Certificate Update](#clocalcertupdt)
+      17. [Write Block](#clocalwriteblock)
+      18. [Finish Local Update](#clocalfinish)
+      19. [Initialize Certificates](#cinitcerts)
+      20. [Disable Nagle Algorithm](#cnagledis)
+      21. [Enable Nagle Algorithm](#cnagleen)
+      22. [Set Radio Off Time-Out](#cradiotimeout)
+      23. [Get Settings](#cgetset)
+      24. [Get Auto Clock Settings](#cgetaclkset)
+      25. [Set Auto Clock Settings](#csetaclkset)
+      26. [Get Date and Time](#cgetdate)
+      27. [Hold Connection](#choldconn)
+      28. [Release Connection](#creleaseconn)
+      29. [Turn Wi-Fi Off / Disable Radio](#cturnwifioff)
+      30. [Turn RS232 Off](#cturnrs232off)
+      31. [Clear AP from memory](#cclearap)
+      32. [Device Health](#cdevhealth)
     2. [UNAPI Commands](#ucommands)
       1. [TCPIP_GET_CAPAB](#cugetcapab)
       2. [TCPIP_GET_IPINFO](#cugetipinfo)
@@ -76,14 +77,14 @@ Copyright (c) 2019 - 2026 Oduvaldo Pavan Junior ( ducasp@ gmail.com ) All rights
       29. [TCPIP_CONFIG_PING](#cucfgping)
        30. [TCPIP_WAIT](#cuwait)
      3. [SSH Commands](#usshcommands)
-       1. [SSH_GET_CAPAB](#cusshgetcapab)
-       2. [SSH_OPEN](#cusshopen)
-       3. [SSH_CLOSE](#cusshclose)
-       4. [SSH_STATE](#cusshstate)
-       5. [SSH_SEND](#cusshsend)
-       6. [SSH_RCV](#cusshrcv)
-       7. [SSH_TERM_TYPE](#cusshtermtype)
-       8. [SSH_WIN_SIZE](#cusshwinsize)
+        1. [SSH_GET_CAPAB](#cusshgetcapab)
+        2. [SSH_OPEN](#cusshopen)
+        3. [SSH_CLOSE](#cusshclose)
+        4. [SSH_STATE](#cusshstate)
+        5. [SSH_SEND](#cusshsend)
+        6. [SSH_RCV](#cusshrcv)
+        7. [SSH_TERM_TYPE](#cusshtermtype)
+        8. [SSH_WIN_SIZE](#cusshwinsize)
         9. [SSH_AUTH_GET_CHALLENGE](#cusshauthgetchallenge)
         10. [SSH_AUTH_RESPOND](#cusshauthrespond)
         11. [SSH_ADD_KNOWN_HOST](#cusshaddknownhost)
@@ -292,6 +293,60 @@ This command will return the board identification string, that identifies the mo
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response       |
 | 4 - X    | Board ID      | Board identification string, NULL (0) terminated, i.e. "UN32C616" |
 
+#### <a name="cfileboard"></a> File Board (ESP32 only)
+
+This command checks a firmware type string against the firmware type compiled into
+the device. It unlocks the local firmware update commands only when the string
+matches. It is intended as a safety check before `START_RS232_UPDATE`.
+
+*Input Parameters:*
+
+| Position | Function     | Value                                                    |
+|:--------:| ------------ | -------------------------------------------------------- |
+| 0 - X    | Firmware Type| Zero-terminated string, for example "UN32C616"           |
+
+*Command Structure:*
+
+| Position | Function          | Value                                                               |
+|:--------:| ----------------- | ------------------------------------------------------------------- |
+| 0        | CMD_BYTE          | 'B'                                                                 |
+| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB) indicating the size of the input parameters |
+| 3 - X    | INPUT_PARAMS      | Firmware type string                                                |
+
+*Response Structure:*
+
+| Position | Function   | Value                                                          |
+|:--------:| ---------- | -------------------------------------------------------------- |
+| 0        | CMD_BYTE   | 'B'                                                            |
+| 1        | Error Code | 0 - Ok, firmware type matches<br/>4 - Invalid parameters or type mismatch |
+
+#### <a name="csetbaud"></a> Set Baud Rate (ESP32 only)
+
+This command sets the serial baud rate and saves it to the configuration. The new
+rate is applied immediately after the response. The host must switch to the new
+rate before sending another command.
+
+*Input Parameters:*
+
+| Position | Function   | Value                                  |
+|:--------:| ---------- | -------------------------------------- |
+| 0        | Baud Index | 0 - 9600<br/>1 - 19200<br/>2 - 57600<br/>3 - 115200<br/>4 - 230400<br/>5 - 460800<br/>6 - 921600<br/>7 - 859372 |
+
+*Command Structure:*
+
+| Position | Function          | Value                                                               |
+|:--------:| ----------------- | ------------------------------------------------------------------- |
+| 0        | CMD_BYTE          | 'd'                                                                 |
+| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB) indicating the size of the input parameters |
+| 3        | INPUT_PARAMS      | Baud index                                                          |
+
+*Response Structure:*
+
+| Position | Function   | Value                                                          |
+|:--------:| ---------- | -------------------------------------------------------------- |
+| 0        | CMD_BYTE   | 'd'                                                            |
+| 1        | Error Code | 0 - Ok, new rate saved<br/>4 - Invalid parameters              |
+
 #### <a name="cretry"></a> Retry Transmission
 
 This command will cause the latest command response to be re-sent.
@@ -464,7 +519,7 @@ The OTA connection parameters, as follow:
 
 | Position | Function          | Value                                                               |
 |:--------:| ----------------- | ------------------------------------------------------------------- |
-| 0        | CMD_BYTE          | 'U'                                                                 |
+| 0        | CMD_BYTE          | 'u'                                                                 |
 | 1-2      | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB) indicating the size of the input parameters |
 | 3-X      | INPUT_PARAMS      | Input parameters                                                    |
 
@@ -472,7 +527,7 @@ The OTA connection parameters, as follow:
 
 | Position | Function   | Value                                                                                                                                                                                                                                                                                          |
 |:--------:| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0        | CMD_BYTE   | 'U'                                                                                                                                                                                                                                                                                            |
+| 0        | CMD_BYTE   | 'u'                                                                                                                                                                                                                                                                                            |
 | 1        | Error Code | 0 - Ok, file was saved and update will occur on next reset<br/>2 - Could not connect to the AP<br/>3 - Could not retrieve the file using the given input parameters<br/>4 - Invalid parameters: too large URL/IP or no terminator on the URL/IP, not enough input data, missing File Path/Name |
 
 #### <a name="clocalfwupdt"></a> Start Local Firmware Update
@@ -661,25 +716,6 @@ The firmware file parameters, as follow:
 | 0        | CMD_BYTE   | 'T'                                                                          |
 | 1        | Error Code | 0 - Ok, new time-out saved<br/>4 - Invalid parameters: not enough input data |
 
-#### <a name="cradiodisable"></a> Disable Radio
-
-This command requests immediate action to disable the radio. **NOTE:** radio won't be disabled if a connection is active or if a command is being received. Most commands, except for Release Connection/Reset/Query, will cause the radio to be re-enabled again.
-
-*Input Parameters:* none
-
-*Command Structure:*
-
-| Position | Function | Value |
-|:--------:| -------- | ----- |
-| 0        | CMD_BYTE | 'D'   |
-
-*Response Structure:*
-
-| Position | Function   | Value         |
-|:--------:| ---------- | ------------- |
-| 0        | CMD_BYTE   | 'D'           |
-| 1        | Error Code | 0 - always Ok |
-
 #### <a name="cgetset"></a> Get Settings
 
 This command will retrieve the current Nagle and Radio Time-Out settings.
@@ -823,9 +859,11 @@ This command requests that the radio connection hold is released, re-enabling ti
 | 0        | CMD_BYTE   | 'h'           |
 | 1        | Error Code | 0 - always Ok |
 
-#### <a name="cturnwifioff"></a> Turn Wi-Fi Off
+#### <a name="cturnwifioff"></a> Turn Wi-Fi Off / Disable Radio
 
-This command requests that Wi-Fi is fully disabled.
+This command requests that Wi-Fi is disabled. The radio is not turned off while a
+connection is active or a command is being received. Most commands, except
+Release Connection, Reset and Query, will turn it back on.
 
 *Input Parameters:* none
 
@@ -982,6 +1020,9 @@ Information to be retrieved:
 |          |                                  | This part of response only exists if error code is 0                            |
 | 4 - 5    | Second Set of Capabilities Flags | 16 bits value (LSB MSB)                                                         |
 | 6 - 7    | Second Set of Feature Flags      | 16 bits value (LSB MSB)                                                         |
+| 8        | Reserved                         | Always 0                                                                        |
+
+The response size for index 4 is 5 bytes.
 
 #### <a name="cugetipinfo"></a> TCPIP_GET_IPINFO
 
@@ -1612,6 +1653,18 @@ Information to be retrieved:
 | 7        | Free Connections                  | 1 byte value                                                                    |
 | 8 - 9    | Max data per SSH data transfer function (SSH_SEND, SSH_RCV, SSH_KEY_EXPORT, SSH_KEY_IMPORT) | 16 bits value (LSB MSB) |
 
+Capability flags:
+- Bit 0: PTY subsystem
+- Bit 3: RAW subsystem
+- Bit 8: Built-in TCP/IP
+- Bit 9: Connection pool shared with built-in TCP/IP
+- Bit 10: Public key authentication
+- Bit 11: Always 0 (keyboard-interactive removed from this implementation)
+- Bit 12: Always 0 (reserved)
+- Bit 13: Host key verification
+- Bit 14: Key import/export
+- Bit 15: Always 0 (reserved)
+
 #### <a name="cusshopen"></a> SSH_OPEN
 
 This command will open a new SSH client connection and authenticate to the remote server.
@@ -1627,11 +1680,21 @@ This command will open a new SSH client connection and authenticate to the remot
 | 8 - X    | Username             | Zero terminated string                                      |
 | X+1 - Y  | Authentication Data  | For password auth: zero terminated password.<br/>For public key auth: no data follows (implementation uses stored key pair). |
 
+Subsystem values:
+
+| Value | Description |
+|:-----:| ----------- |
+| 0     | PTY |
+| 1     | SFTP (not implemented) |
+| 2     | SCP (not implemented) |
+| 4     | RAW |
+| 3, 5-255 | Reserved |
+
 Flags byte:
-- Bit 0: Authentication method (0 = password, 1 = public key). Ignored when bit 2 is set.
-- Bit 1: Anonymous Authentication. Cannot be combined with bit 2.
-- Bit 2: Keyboard-Interactive Authentication
-- Bit 3: Non ANSI filter enable (PTY only)
+- Bit 0: Authentication method (0 = password, 1 = public key)
+- Bit 1: Anonymous Authentication. Cannot be combined with bit 0.
+- Bit 2: Keyboard-Interactive Authentication. Not supported; returns error 1.
+- Bit 3: Reserved; ignored.
 - Bit 4: Host key verification. When set, the remote server's host key is checked against the known hosts list. If unknown, error 132 is returned with the SHA-256 fingerprint.
 - Bits 5-7: Unused, must be zero
 
@@ -1648,13 +1711,16 @@ Flags byte:
 | Position | Function          | Value                                                                                                                                                                                                                                                                                 |
 |:--------:| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE          | 82                                                                                                                                                                                                                                                                                    |
-| 1        | Error Code        | 0 - Ok<br/>1 - Not implemented (SSH client not supported)<br/>2 - Not connected to the network<br/>4 - Invalid parameters: not enough input data or invalid values<br/>9 - No free connections available, close one and try again<br/>11 - Connection could not be established or authentication failed<br/>127 - Not enough memory to create a new session<br/>128 - The key used as password is invalid format<br/>129 - The key or password used to authenticate session was not accepted<br/>130 - An error occurred while requesting a shell for PTY<br/>131 - Remote server requires keyboard-interactive auth but a different method was requested<br/>132 - Remote server's host key is unknown (host key verification enabled, see response data for fingerprint)<br/>133 - No key pair has been loaded or generated (public key auth requested)<br/>135 - Another connection is pending host key approval, close or approve the pending connection first |
+| 1        | Error Code        | 0 - Ok<br/>1 - Not implemented (SSH client not supported)<br/>2 - Not connected to the network<br/>4 - Invalid parameters: not enough input data or invalid values<br/>9 - No free connections available, close one and try again<br/>11 - Connection could not be established<br/>127 - Not enough memory to create a new session<br/>128 - The key used as password is invalid format<br/>129 - The key or password used to authenticate session was not accepted<br/>130 - An error occurred while requesting a shell for PTY<br/>132 - Remote server's host key is unknown (host key verification enabled, see response data for fingerprint)<br/>133 - No key pair has been loaded or generated (public key auth requested)<br/>135 - Another connection is pending host key approval, close or approve the pending connection first |
 | 2 - 3    | Response Size     | 16 bits value (MSB LSB) indicating the size of the response                                                                                                                                                                                                                          |
 |          |                   | This part of response only exists if error code is 0 or 132                                                                                                                                                                                                                          |
 | 4        | Connection Number | 1 byte value (only present if error code is 0 or 132)                                                                                                                                                                                                                                |
-| 5 - 36   | Host FingerPrint  | Base64 encoded SHA-256 of the remote server's public key (only present if error code is 132)                                                                                                                                                                                         |
+| 5 - 47   | Host FingerPrint  | Base64 encoded SHA-256 of the remote server's public key, padding removed (43 characters, only present if error code is 132)                                                                                                                                                        |
+| 48       | Terminator        | 0x00 (only present if error code is 132)                                                                                                                                                                                                                                             |
 
-#### <a name="cusshclose"></a> TCPIP_SSH_CLOSE
+When error code is 132, the response size is 45: connection number, 43 fingerprint characters, and the terminating NUL.
+
+#### <a name="cusshclose"></a> SSH_CLOSE
 
 This command will close an existing SSH connection.
 
@@ -1680,7 +1746,7 @@ This command will close an existing SSH connection.
 | 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response: always 0x0000                                     |
 
-#### <a name="cusshstate"></a> TCPIP_SSH_STATE
+#### <a name="cusshstate"></a> SSH_STATE
 
 This command will retrieve the state of an existing SSH connection.
 
@@ -1709,7 +1775,9 @@ This command will retrieve the state of an existing SSH connection.
 | 4        | Connection state                | 1 byte value (0=Closed, 1=Connecting, 2=Authenticating, 3=Connected, 4=Error, 5=AuthChallenge, 6=HostUnknown)               |
 | 5 - 6    | Total available incoming bytes  | 16 bits value (LSB MSB)                                                                                                    |
 
-#### <a name="cusshsend"></a> TCPIP_SSH_SEND
+State 5 (AuthChallenge) is defined by the specification but is not produced by this implementation.
+
+#### <a name="cusshsend"></a> SSH_SEND
 
 This command will send data (stdin) over an existing SSH connection.
 
@@ -1738,7 +1806,7 @@ This command will send data (stdin) over an existing SSH connection.
 | 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not Connected)<br/>13 - Insufficient buffer space |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response: always 0x0000                                                                                               |
 
-#### <a name="cusshrcv"></a> TCPIP_SSH_RCV
+#### <a name="cusshrcv"></a> SSH_RCV
 
 This command will retrieve data (stdout/stderr) received from an existing SSH connection.
 
@@ -1769,25 +1837,23 @@ This command will retrieve data (stdout/stderr) received from an existing SSH co
 |          |               | This part of response only exists if error code and response size are 0                                                                                                        |
 | 4 - X    | Received Data | Data retrieved                                                                                                                                                                 |
 
-#### <a name="cusshtermtype"></a> TCPIP_SSH_TERM_TYPE
+#### <a name="cusshtermtype"></a> SSH_TERM_TYPE
 
 This command will retrieve or set the terminal type to be reported to the remote SSH server.
-**NOTE** This setting does not affect currently open sections
+**NOTE** This setting does not affect currently open sessions
 
-*Input Parameters for GET (B = 0):*
-
-| Position | Function          | Value        |
-|:--------:| ----------------- | ------------ |
-| 0        | Connection Number | 1 byte value |
-| 1        | GET               | 0            |
-
-*Input Parameters for SET (B = 1):*
+*Input Parameters for GET (GET/SET = 0):*
 
 | Position | Function          | Value        |
 |:--------:| ----------------- | ------------ |
-| 0        | Connection Number | 1 byte value |
-| 1        | SET               | 1            |
-| 2        | Terminal Type     | 1 byte value |
+| 0        | GET               | 0            |
+
+*Input Parameters for SET (GET/SET = 1):*
+
+| Position | Function          | Value        |
+|:--------:| ----------------- | ------------ |
+| 0        | SET               | 1            |
+| 1        | Terminal Type     | 1 byte value |
 
 Terminal Type values:
 
@@ -1822,29 +1888,27 @@ Default terminal type (when not explicitly set) is VT-52 (0).
 | Position | Function      | Value                                                                                                                  |
 |:--------:| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE      | 87                                                                                                                     |
-| 1        | Error Code    | 0 - Ok (SET)<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data or invalid GET/SET or type value<br/>11 - Connection number is not open or is not an SSH connection |
+| 1        | Error Code    | 0 - Ok (SET)<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data or invalid GET/SET or type value |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response: always 0x0000                                             |
 
-#### <a name="cusshwinsize"></a> TCPIP_SSH_WIN_SIZE
+#### <a name="cusshwinsize"></a> SSH_WIN_SIZE
 
 This command will retrieve or set the terminal window size (rows and columns) to be reported to the remote SSH server.
-**NOTE** This setting does not affect currently open sections
+**NOTE** This setting does not affect currently open sessions
 
-*Input Parameters for GET (B = 0):*
-
-| Position | Function          | Value        |
-|:--------:| ----------------- | ------------ |
-| 0        | Connection Number | 1 byte value |
-| 1        | GET/SET           | 0            |
-
-*Input Parameters for SET (B = 1):*
+*Input Parameters for GET (GET/SET = 0):*
 
 | Position | Function          | Value        |
 |:--------:| ----------------- | ------------ |
-| 0        | Connection Number | 1 byte value |
-| 1        | GET/SET           | 1            |
-| 2        | Rows              | 1 byte value |
-| 3        | Columns           | 1 byte value |
+| 0        | GET/SET           | 0            |
+
+*Input Parameters for SET (GET/SET = 1):*
+
+| Position | Function          | Value        |
+|:--------:| ----------------- | ------------ |
+| 0        | GET/SET           | 1            |
+| 1        | Rows              | 1 byte value |
+| 2        | Columns           | 1 byte value |
 
 Default window size (when not explicitly set) is 24 rows × 40 columns.
 
@@ -1871,69 +1935,16 @@ Default window size (when not explicitly set) is 24 rows × 40 columns.
 | Position | Function      | Value                                                                                                                  |
 |:--------:| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE      | 88                                                                                                                     |
-| 1        | Error Code    | 0 - Ok (SET)<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data or invalid GET/SET or rows/cols values<br/>11 - Connection number is not open or is not an SSH connection |
+| 1        | Error Code    | 0 - Ok (SET)<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data or invalid GET/SET or rows/cols values |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response: always 0x0000                                             |
 
 #### <a name="cusshauthgetchallenge"></a> SSH_AUTH_GET_CHALLENGE
 
-This command will retrieve the current keyboard-interactive authentication challenge from the remote server.
-
-*Input Parameters:*
-
-| Position | Function          | Value        |
-|:--------:| ----------------- | ------------ |
-| 0        | Connection Number | 1 byte value |
-
-*Command Structure:*
-
-| Position | Function          | Value                                                               |
-|:--------:| ----------------- | ------------------------------------------------------------------- |
-| 0        | CMD_BYTE          | 89                                                                  |
-| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB) indicating the size of the input parameters |
-| 3        | INPUT_PARAMS      | Connection Number                                                   |
-
-*Response Structure:*
-
-| Position | Function                          | Value                                                                                                                                                                       |
-|:--------:| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0        | CMD_BYTE                          | 89                                                                                                                                                                          |
-| 1        | Error Code                        | 0 - Ok<br/>1 - Not implemented<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not AuthChallenge)<br/>13 - Insufficient buffer space |
-| 2 - 3    | Response Size                     | 16 bits value (MSB LSB) indicating the size of the response                                                                                                                 |
-|          |                                   | This part of response only exists if error code is 0 or 13                                                                                                                  |
-| **When error code is 0 (Ok):**   |                                   |                                                                                                                                                                             |
-| 4        | Number of prompts                 | 1 byte value                                                                                                                                                                |
-| 5        | Echo flags                        | 1 byte value (bit N set = echo the response for prompt N)                                                                                                                   |
-| 6 - X    | Challenge data                    | Sequence of zero-terminated strings: Name\0Instruction\0Prompt1\0Prompt2\0\0                                                                                                |
-| **When error code is 13 (ERR_BUFFER):** |                                   |                                                                                                                                                                             |
-| 4 - 5    | Required buffer size              | 16 bits value (LSB MSB)                                                                                                                                                     |
+**This command is not supported by this implementation. It returns error code 1 (Not implemented).**
 
 #### <a name="cusshauthrespond"></a> SSH_AUTH_RESPOND
 
-This command will send responses to the current keyboard-interactive authentication challenge.
-
-*Input Parameters:*
-
-| Position | Function                          | Value                                                       |
-|:--------:| --------------------------------- | ----------------------------------------------------------- |
-| 0        | Connection Number                 | 1 byte value                                                |
-| 1        | Number of responses               | 1 byte value                                                |
-| 2 - X    | Response strings                  | Sequence of zero-terminated strings: Resp1\0Resp2\0\0       |
-
-*Command Structure:*
-
-| Position | Function          | Value                                                               |
-|:--------:| ----------------- | ------------------------------------------------------------------- |
-| 0        | CMD_BYTE          | 8A                                                                  |
-| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB) indicating the size of the input parameters |
-| 3 - X    | INPUT_PARAMS      | Input parameters                                                    |
-
-*Response Structure:*
-
-| Position | Function      | Value                                                                                                                                                                       |
-|:--------:| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0        | CMD_BYTE      | 8A                                                                                                                                                                          |
-| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>4 - Invalid parameters: response count mismatch<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not AuthChallenge)<br/>129 - The password or response was not accepted |
-| 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response: always 0x0000                                                                                                  |
+**This command is not supported by this implementation. It returns error code 1 (Not implemented).**
 
 #### <a name="cusshaddknownhost"></a> SSH_ADD_KNOWN_HOST
 
@@ -1958,7 +1969,7 @@ This command accepts the remote server's host key that was found unknown during 
 | Position | Function      | Value                                                                                                                                                                 |
 |:--------:| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE      | 8B                                                                                                                                                                    |
-| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>4 - Invalid parameters<br/>9 - No free connections<br/>11 - Connection number is not open or is not in HostUnknown state<br/>127 - Not enough memory<br/>128 - Invalid key format<br/>129 - Authentication failed<br/>130 - PTY request error |
+| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>3 - Host key could not be persisted<br/>4 - Invalid parameters<br/>9 - No free connections<br/>11 - Connection number is not open or is not in HostUnknown state<br/>128 - Invalid key format<br/>129 - Authentication failed<br/>130 - PTY request error |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response: always 0x0000                                                                                            |
 
 #### <a name="cusshkeygen"></a> SSH_KEY_GEN

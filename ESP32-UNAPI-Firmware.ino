@@ -90,7 +90,6 @@ static byte udpPeekBuf[1500];
 
 const char chVer[4] = "1.1";
 byte btConnections[4] = {CONN_CLOSED,CONN_CLOSED,CONN_CLOSED,CONN_CLOSED};
-bool btSSHFilter[4] = {false,false,false,false};
 //UDP Objects
 WiFiUDP Udp1, Udp2, Udp3, Udp4;
 //TCP Connection Objects
@@ -161,19 +160,11 @@ static uint8_t sshTermType = TERM_VT52;
 static uint8_t sshWinRow = 24;
 static uint8_t sshWinCol = 40;
 
-// SSH keyboard-interactive authentication state
-static bool    sshKbdIntActive[4]         = {false, false, false, false};
-static byte    sshSubsystems[4]           = {0, 0, 0, 0};
-#define SSH_CHALLENGE_BUF_SIZE 512
-static byte    sshChallengeData[4][SSH_CHALLENGE_BUF_SIZE];
-static unsigned int sshChallengeDataLen[4] = {0, 0, 0, 0};
-static byte    sshChallengePrompts[4]      = {0, 0, 0, 0};
-static byte    sshChallengeEchoFlags[4]    = {0, 0, 0, 0};
-
-// SSH host key verification state (per-slot)
+// SSH subsystem and host key verification state (per-slot)
+static byte      sshSubsystems[4]           = {0, 0, 0, 0};
 static uint8_t   sshPendingHash[4][SSH_KNOWN_HOST_HASH_SIZE];
 static bool      sshPendingHashValid[4]    = {false, false, false, false};
-static uint8_t   sshPendingAuthType[4];     // 0=pwd, 1=pubkey, 2=kbd-int, 3=anon
+static uint8_t   sshPendingAuthType[4];     // 0=pwd, 1=pubkey, 3=anon
 static char      sshPendingUser[4][SSH_CRED_USER_MAX];
 static uint8_t   sshPendingSecret[SSH_CRED_SECRET_MAX];
 static uint16_t  sshPendingSecretLen;
@@ -194,7 +185,6 @@ void DisableRadio();
 void RadioUpdateStatus();
 void ScheduleTimeoutCheck();
 void CertificatesHash(size_t certsSize, const unsigned char *certBuff, byte shaResult[32]);
-void filter_ssh_buffer_inplace(uint8_t conn_id, uint8_t *buffer, int *length, bool reset);
 
 bool bLedStatus = false;
 
@@ -1185,11 +1175,7 @@ void WarmBoot() {
     // approval would survive the warm boot and block new SSH_OPEN calls
     sshPendingValid[bti] = false;
     sshPendingHashValid[bti] = false;
-    sshKbdIntActive[bti] = false;
-    sshChallengeDataLen[bti] = 0;
     sshSubsystems[bti] = 0;
-    btSSHFilter[bti] = false;
-    filter_ssh_buffer_inplace(bti+1, NULL, NULL, true);
   }
   sshPendingSecretLen = 0;
   if ((!bWiFiOn)&&(stDeviceConfiguration.ucAutoClock!=3))
@@ -1197,165 +1183,6 @@ void WarmBoot() {
     bWiFiOn = true;
     RadioUpdateStatus();
   }
-}
-
-/**
- * Filters the SSH buffer in-place using a non-destructive state machine.
- * Supports up to 4 concurrent connections (conn_id 1 to 4).
- * Combines carryover safely at the front via a single memory shift, preserving heap stability.
- */
-void filter_ssh_buffer_inplace(uint8_t conn_id, uint8_t *buffer, int *length, bool reset = false) {
-    // 1. Enforce bounds to prevent memory corruption (must be 1, 2, 3, or 4)
-    if (conn_id < 1 || conn_id > 4) {
-        return; 
-    }
-
-    // 2. Persistent array of states for the 4 connections
-    static SshFilterState connections[4];
-
-    // 3. Grab a reference to the specific connection's state block
-    SshFilterState &s = connections[conn_id - 1];
-
-    // --- THE RESET BLOCK ---
-    if (reset) {
-        s.carry_len = 0; 
-        s.state = STATE_TEXT;
-        s.drop_sequence = false;
-        s.is_extended_color = false;
-        s.current_param = 0;
-        s.prev_param = 0;
-        return; 
-    }
-
-    // Standard safety checks
-    if (buffer == NULL || length == NULL || *length <= 0) {
-        return;
-    }
-
-    // INJECT CARRYOVER: Shift the new payload forward ONCE to clear space at the front.
-    // This hardware-accelerated move is instantaneous and prevents overwriting fresh network data.
-    if (s.carry_len > 0) {
-        memmove(buffer + s.carry_len, buffer, *length);
-        memcpy(buffer, s.carryover, s.carry_len);
-        *length += s.carry_len;
-        s.carry_len = 0;
-    }
-
-    int read_idx = 0;
-    int write_idx = 0;
-    int input_len = *length;
-    
-    // Tracks where the current escape sequence starts in the stream
-    int seq_start_offset = 0; 
-
-    // Pure linear sweep (O(N) complexity)
-    while (read_idx < input_len) {
-        uint8_t c = buffer[read_idx++];
-
-        // Commit every character directly to the clean output track
-        buffer[write_idx++] = c;
-
-        switch (s.state) {
-            case STATE_TEXT:
-                if (c == 0x1B) { // ESC character detected
-                    s.state = STATE_ESC;
-                    seq_start_offset = write_idx - 1; // Save exact stream position of ESC
-                    s.drop_sequence = false;
-                }
-                break;
-
-            case STATE_ESC:
-                if (c == '[') {
-                    s.state = STATE_CSI;
-                    s.is_extended_color = false;
-                    s.current_param = 0;
-                    s.prev_param = 0;
-                } 
-                else if (c == ']') {
-                    s.state = STATE_SKIP_OSC;
-                    s.drop_sequence = true;
-                } 
-                else if (c == '(' || c == ')') {
-                    // Drop VT100 character set commands instantly by rolling back the pointer
-                    write_idx = seq_start_offset;
-                    s.state = STATE_TEXT; 
-                }
-                else {
-                    s.state = STATE_TEXT; 
-                }
-                break;
-
-            case STATE_CSI:
-                if (c >= '0' && c <= '9') {
-                    s.current_param = (s.current_param * 10) + (c - '0');
-                } 
-                else if (c == ';') {
-                    if ((s.prev_param == 38 || s.prev_param == 48 || s.prev_param == 58) && 
-                        (s.current_param == 5 || s.current_param == 2)) {
-                        s.is_extended_color = true;
-                    }
-                    s.prev_param = s.current_param;
-                    s.current_param = 0;
-                }
-                else if (c == '?') {
-                    s.drop_sequence = true;
-                }
-
-                if (c >= 0x40 && c <= 0x7E) {
-                    if (c == 'm' && s.is_extended_color) {
-                        s.drop_sequence = true;
-                    } else if (c == 'm') {
-                        s.drop_sequence = false; // Never drop standard layout colors
-                    }
-
-                    if (s.drop_sequence) {
-                        // Squeeze out unwanted color sequence safely by rolling back pointer
-                        write_idx = seq_start_offset; 
-                    }
-                    s.state = STATE_TEXT;
-                }
-                break;
-
-            case STATE_SKIP_OSC:
-                if (c == 0x07) { 
-                    write_idx = seq_start_offset; 
-                    s.state = STATE_TEXT;
-                } 
-                else if (c == 0x1B) { 
-                    s.state = STATE_OSC_EXPECT_ST;
-                }
-                break;
-
-            case STATE_OSC_EXPECT_ST:
-                if (c == '\\' || c == 0x07) { 
-                    write_idx = seq_start_offset; 
-                    s.state = STATE_TEXT;
-                } else if (c != 0x1B) {
-                    s.state = STATE_SKIP_OSC;
-                }
-                break;
-        }
-    }
-
-    // If the network chunk ends while we are actively parsing an incomplete sequence
-    if (s.state != STATE_TEXT && write_idx > seq_start_offset) {
-        int incomplete_len = write_idx - seq_start_offset;
-        
-        if (incomplete_len <= (int)sizeof(s.carryover)) {
-            // Save the raw sequence bytes to be stitched into the front of the next chunk
-            memcpy(s.carryover, buffer + seq_start_offset, incomplete_len);
-            s.carry_len = incomplete_len;
-        } else {
-            s.carry_len = 0; 
-        }
-        
-        // Trim the incomplete sequence from the current chunk output
-        write_idx = seq_start_offset;
-    } else {
-        s.carry_len = 0;
-    }
-
-    *length = write_idx;
 }
 
 static void initKnownHostsFile() {
@@ -1490,7 +1317,6 @@ static byte sshFinishSession(byte slot, ssh_session session, ssh_channel channel
     sshSessions[slot] = session;
     sshChannels[slot] = channel;
     btConnections[slot] = CONN_SSH;
-    sshKbdIntActive[slot] = false;
     sshPendingValid[slot] = false;
     return UNAPI_ERR_OK;
 }
@@ -1665,36 +1491,29 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
   if ((subsystem != SSH_SUB_PTY) && (subsystem != SSH_SUB_RAW))
     return UNAPI_ERR_NOT_IMP;
   // Flags:
-  // bit 0: auth method (0=password, 1=public key). Ignored when bit 2 is set.
-  // bit 1: Anonymous Authentication. Cannot be combined with bit 2.
-  // bit 2: Keyboard-Interactive Authentication
-  // bit 3: Non ANSI filter
+  // bit 0: auth method (0=password, 1=public key)
+  // bit 1: Anonymous Authentication. Cannot be combined with bit 0.
+  // bit 2: Keyboard-Interactive Authentication (not supported, returns NOT_IMP)
+  // bit 3: Reserved, ignored
   // bit 4: Host key verification (returns SSH_ERR_UNKNOWN_HOST + hash if unknown)
   // bits 5-7: Unused, must be zero
   byte flags = params[7];
   if (flags > 0x1f)
     return UNAPI_ERR_INV_PARAM;
-  if (((flags & 0x06) == 0x06) || ((flags & 0x03) == 0x03))
-    return UNAPI_ERR_INV_PARAM; // bit 1 can't be set when bit 0 or bit 2 is set
+  if (flags & 0x04)
+    return UNAPI_ERR_NOT_IMP;
+  if ((flags & 0x03) == 0x03)
+    return UNAPI_ERR_INV_PARAM; // anonymous cannot be combined with public key
   bool usePubKey = (flags & 0x01) != 0;
   bool anonymousConnection = (flags & 0x02) != 0;
-  bool useKbdInt = (flags & 0x04) != 0;
-  bool bFilter = (flags & 0x08) != 0;
   bool verifyHostKey = (flags & 0x10) != 0;
-
-  if (bFilter && subsystem != SSH_SUB_PTY)
-    return UNAPI_ERR_INV_PARAM;
 
   unsigned int userOff = 8;
   unsigned int userLen = 0;
   unsigned int authOff;
   unsigned int authLen = 0;
 
-  if (useKbdInt) {
-    // Keyboard-interactive: only username is needed, no auth data
-    while (userOff + userLen < paramLen && params[userOff + userLen] != 0) userLen++;
-    if (userLen == 0 || userOff + userLen >= paramLen) return UNAPI_ERR_INV_PARAM;
-  } else if (usePubKey) {
+  if (usePubKey) {
     // Public key: only username needed, no password field
     while (userOff + userLen < paramLen && params[userOff + userLen] != 0) userLen++;
     if (userLen == 0 || userOff + userLen >= paramLen) return UNAPI_ERR_INV_PARAM;
@@ -1705,6 +1524,13 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
     authOff = userOff + userLen + 1;
     while (authOff + authLen < paramLen && params[authOff + authLen] != 0) authLen++;
     if (authLen == 0) return UNAPI_ERR_INV_PARAM;
+    // The password is the last field. If the caller omitted its terminator,
+    // close the string at the end of the command data instead of reading
+    // beyond paramLen.
+    if (authOff + authLen == paramLen) {
+      if (paramLen >= MAX_CMD_DATA_LEN) return UNAPI_ERR_INV_PARAM;
+      params[paramLen] = 0;
+    }
   }
 
   // Reject if another connection is pending host key approval
@@ -1718,7 +1544,6 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
     if (btConnections[slot] == CONN_CLOSED) break;
   if (slot == 4) return UNAPI_ERR_NO_FREE_CONN;
 
-  btSSHFilter[slot] = bFilter;
   // Create SSH session
   ssh_session session = ssh_new();
   if (session == NULL) return SSH_ERR_NO_RSS;
@@ -1750,12 +1575,7 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
       if (ssh_get_publickey_hash(key, SSH_PUBLICKEY_HASH_SHA256, &hash, &hlen) == SSH_OK && hlen == SSH_KNOWN_HOST_HASH_SIZE) {
         if (!isHostKnown(hash)) {
           // Save credentials for SSH_ADD_KNOWN_HOST resume (shared buffer)
-          if (useKbdInt) {
-            sshPendingAuthType[slot] = 2;
-            strncpy(sshPendingUser[slot], (const char*)&params[userOff], SSH_CRED_USER_MAX - 1);
-            sshPendingUser[slot][SSH_CRED_USER_MAX - 1] = '\0';
-            sshPendingSecretLen = 0;
-          } else if (usePubKey) {
+          if (usePubKey) {
             sshPendingAuthType[slot] = 1;
             strncpy(sshPendingUser[slot], (const char*)&params[userOff], SSH_CRED_USER_MAX - 1);
             sshPendingUser[slot][SSH_CRED_USER_MAX - 1] = '\0';
@@ -1788,18 +1608,6 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
       }
       ssh_key_free(key);
     }
-  }
-
-  if (useKbdInt) {
-    // Keyboard-interactive: defer authentication, store session as-is
-    sshSessions[slot] = session;
-    sshChannels[slot] = NULL;
-    sshSubsystems[slot] = subsystem;
-    btConnections[slot] = CONN_SSH;
-    sshKbdIntActive[slot] = true;
-    sshChallengeDataLen[slot] = 0;
-    *outConnNum = slot + 1;
-    return UNAPI_ERR_OK;
   }
 
   // Authenticate
@@ -1843,7 +1651,7 @@ static byte sshAddKnownHost(byte connNum) {
   if (!sshPendingHashValid[slot]) return UNAPI_ERR_NO_CONN;
 
   if (!addHostToKnown(sshPendingHash[slot])) {
-    return SSH_ERR_NO_RSS;
+    return UNAPI_ERR_NO_DATA;
   }
   sshPendingHashValid[slot] = false;
 
@@ -1858,14 +1666,6 @@ static byte sshAddKnownHost(byte connNum) {
   byte authType = sshPendingAuthType[slot];
   ssh_channel channel = NULL;
   byte result;
-
-  if (authType == 2) {
-    sshKbdIntActive[slot] = true;
-    sshChallengeDataLen[slot] = 0;
-    sshChannels[slot] = NULL;
-    sshPendingValid[slot] = false;
-    return UNAPI_ERR_OK;
-  }
 
   if (authType == 1) {
     if (!g_sshKeyLoaded) goto fail_cleanup;
@@ -1918,9 +1718,7 @@ static byte sshClose(byte connNum) {
     ssh_free(sshSessions[slot]);
     sshSessions[slot] = NULL;
   }
-  sshKbdIntActive[slot] = false;
   sshSubsystems[slot] = 0;
-  sshChallengeDataLen[slot] = 0;
   sshPendingHashValid[slot] = false;
   sshPendingValid[slot] = false;
   sshPendingSecretLen = 0;
@@ -1931,22 +1729,13 @@ static byte sshClose(byte connNum) {
 static byte sshState(byte connNum, uint8_t *state, uint16_t *avail) {
   if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
   byte slot = connNum - 1;
-  if (btConnections[slot] != CONN_SSH || sshSessions[slot] == NULL) {
-    *state = SSH_CLOSED;
-    return UNAPI_ERR_OK;
-  }
+  if (btConnections[slot] != CONN_SSH || sshSessions[slot] == NULL)
+    return UNAPI_ERR_NO_CONN;
 
   // Check for HostUnknown state (pending host key approval)
   if (sshPendingHashValid[slot]) {
     *state = SSH_HOST_UNKNOWN;
     *avail = 0;
-    return UNAPI_ERR_OK;
-  }
-
-  // Check for keyboard-interactive auth in progress
-  if (sshKbdIntActive[slot]) {
-    *state = SSH_AUTH_CHALLENGE;
-    *avail = (uint16_t)sshChallengeDataLen[slot];
     return UNAPI_ERR_OK;
   }
 
@@ -1987,8 +1776,6 @@ static byte sshReceive(byte connNum, byte *buf, uint16_t maxSize, uint16_t *outL
   int n = ssh_channel_read_nonblocking(sshChannels[slot], buf, maxSize, 0);
   if (n == SSH_ERROR) return UNAPI_ERR_CONN_STATE;
   if (n == 0) return UNAPI_ERR_NO_DATA;
-  if (btSSHFilter[slot])
-    filter_ssh_buffer_inplace(connNum, buf, &n);
   *outLen = (uint16_t)n;
   return UNAPI_ERR_OK;
 }
@@ -2005,162 +1792,6 @@ static byte sshSetWinSize(byte rows, byte cols) {
   sshWinCol = cols;
   return UNAPI_ERR_OK;
 }
-
-static byte sshAuthGetChallenge(byte connNum, byte *buf, unsigned int bufSize,
-                                byte *outPrompts, byte *outEchoFlags, unsigned int *outLen)
-{
-  if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
-  byte slot = connNum - 1;
-  if (btConnections[slot] != CONN_SSH || sshSessions[slot] == NULL)
-    return UNAPI_ERR_NO_CONN;
-  if (!sshKbdIntActive[slot]) return UNAPI_ERR_CONN_STATE;
-
-  // If challenge data is not yet cached, fetch it from libssh
-  if (sshChallengeDataLen[slot] == 0) {
-    int rc = ssh_userauth_kbdint(sshSessions[slot], NULL, NULL);
-    if (rc == SSH_AUTH_SUCCESS) {
-        // Auth succeeded: open channel and set up subsystem
-        ssh_channel channel = ssh_channel_new(sshSessions[slot]);
-        if (channel == NULL) {
-          sshKbdIntActive[slot] = false;
-          return SSH_ERR_NO_RSS;
-        }
-        if (ssh_channel_open_session(channel) != SSH_OK) {
-          ssh_channel_free(channel);
-          sshKbdIntActive[slot] = false;
-          return UNAPI_ERR_NO_CONN;
-        }
-
-        if (sshSubsystems[slot] == SSH_SUB_PTY) {
-          const char *termStr;
-          switch (sshTermType) {
-            case TERM_VT52: termStr = "vt52"; break;
-            case TERM_ANSI: termStr = "ansi"; break;
-            default: termStr = "xterm"; break;
-          }
-          ssh_channel_request_pty_size(channel, termStr, sshWinCol, sshWinRow);
-          if (ssh_channel_request_shell(channel) != SSH_OK) {
-            ssh_channel_close(channel);
-            ssh_channel_free(channel);
-            sshKbdIntActive[slot] = false;
-            return SSH_ERR_PTY_REQ;
-          }
-          // Force a window size update to "wake up" the shell
-          ssh_channel_change_pty_size(channel, sshWinCol, sshWinRow);
-        }
-
-        sshChannels[slot] = channel;
-        sshKbdIntActive[slot] = false;
-        return UNAPI_ERR_OK;
-    }
-    else if (rc == SSH_AUTH_DENIED) {
-      return SSH_ERR_AUTH_TRY_OTHER;
-    }    
-    else if (rc != SSH_AUTH_INFO) {
-      return UNAPI_ERR_CONN_STATE;
-    }
-
-    const char *name = ssh_userauth_kbdint_getname(sshSessions[slot]);
-    const char *instruction = ssh_userauth_kbdint_getinstruction(sshSessions[slot]);
-    int numPrompts = ssh_userauth_kbdint_getnprompts(sshSessions[slot]);
-    if (name == NULL) name = "";
-    if (instruction == NULL) instruction = "";
-
-    unsigned int pos = 0;
-    byte echoFlags = 0;
-
-    // Write name, instruction, prompts into cache
-    auto writeStr = [&](const char *s) {
-      unsigned int slen = strlen(s) + 1;
-      if (pos + slen <= SSH_CHALLENGE_BUF_SIZE) {
-        memcpy(sshChallengeData[slot] + pos, s, slen);
-        pos += slen;
-      }
-    };
-
-    writeStr(name);
-    writeStr(instruction);
-    for (int i = 0; i < numPrompts; i++) {
-      char echo = 0;
-      const char *prompt = ssh_userauth_kbdint_getprompt(sshSessions[slot], i, &echo);
-      if (prompt == NULL) prompt = "";
-      writeStr(prompt);
-      if (echo) echoFlags |= (1 << i);
-    }
-    // Final terminator
-    if (pos < SSH_CHALLENGE_BUF_SIZE) sshChallengeData[slot][pos] = 0;
-    pos++;
-
-    sshChallengeDataLen[slot] = pos;
-    sshChallengePrompts[slot] = (byte)numPrompts;
-    sshChallengeEchoFlags[slot] = echoFlags;
-  }
-
-  // Serve from cache
-  unsigned int needed = sshChallengeDataLen[slot];
-  if (needed > bufSize) {
-    *outLen = needed;
-    return UNAPI_ERR_BUFFER;
-  }
-
-  memcpy(buf, sshChallengeData[slot], needed);
-  *outPrompts = sshChallengePrompts[slot];
-  *outEchoFlags = sshChallengeEchoFlags[slot];
-  *outLen = needed;
-  return UNAPI_ERR_OK;
-}
-
-static byte sshAuthRespond(byte connNum, byte *responseBlock, unsigned int respLen)
-{
-  if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
-  byte slot = connNum - 1;
-  if (btConnections[slot] != CONN_SSH || sshSessions[slot] == NULL)
-    return UNAPI_ERR_NO_CONN;
-  if (!sshKbdIntActive[slot]) return UNAPI_ERR_CONN_STATE;
-
-  // Parse response block: count byte followed by zero-terminated strings
-  byte count = responseBlock[0];
-  if (count == 0 || count != sshChallengePrompts[slot]) return UNAPI_ERR_INV_PARAM;
-
-  unsigned int off = 1;
-  for (byte i = 0; i < count; i++) {
-    if (off >= respLen) return UNAPI_ERR_INV_PARAM;
-    const char *answer = (const char *)(responseBlock + off);
-    if (ssh_userauth_kbdint_setanswer(sshSessions[slot], i, answer))
-      return SSH_ERR_PWD;
-    off += strlen(answer) + 1;
-  }
-
-  // Clear cached challenge data
-  sshChallengeDataLen[slot] = 0;
-
-  // Submit answers
-  int rc = ssh_userauth_kbdint(sshSessions[slot], NULL, NULL);
-
-  if (rc == SSH_AUTH_SUCCESS) {
-    ssh_channel channel = ssh_channel_new(sshSessions[slot]);
-    if (channel == NULL) { sshKbdIntActive[slot] = false; return SSH_ERR_NO_RSS; }
-    if (ssh_channel_open_session(channel) != SSH_OK) {
-      ssh_channel_free(channel); sshKbdIntActive[slot] = false; return UNAPI_ERR_NO_CONN;
-    }
-    byte result = sshFinishSession(slot, sshSessions[slot], channel);
-    if (result != UNAPI_ERR_OK) {
-      ssh_channel_close(channel); ssh_channel_free(channel);
-      sshKbdIntActive[slot] = false;
-    }
-    return result;
-  }
-
-  if (rc == SSH_AUTH_INFO) {
-    // Another challenge available, will be cached on next GET_CHALLENGE
-    return UNAPI_ERR_OK;
-  }
-
-  // SSH_AUTH_DENIED, SSH_AUTH_ERROR, SSH_AUTH_PARTIAL, etc.
-  sshKbdIntActive[slot] = false;
-  return SSH_ERR_PWD;
-}
-
 
 void received_data_parser () {
   static bool bInit = false;
@@ -3053,12 +2684,12 @@ proccesscmd:
             // 8 - Built-in TCP/IP
             // 9 - Connection pool shared with built-in TCP/IP
             // 10 - Support Public Key Authentication
-            // 11 - Support Keyboard-Interactive Authentication (it is here, tested, but seems libssh ESP32 has a bug with it, did not work for me, YMMV)
-            // 12 - Support non ANSI code filtering on PTY
             // 13 - Host key verification (SSH_ADD_KNOWN_HOST)
             // 14 - Support Key Import/Export (SSH_KEY_IMPORT, SSH_KEY_EXPORT)
+            // 11 is disabled (keyboard-interactive removed)
+            // 12 and 15 are always 0 (reserved)
             Serial.write(B00001001); //flags LSB
-            Serial.write(B01111111); //flags MSB (bits 10 and 14 now set)
+            Serial.write(B01100111); //flags MSB (bits 8,9,10,13,14)
             Serial.write(4); //Max 4 simultaneous SSH conns
             Serial.write(4 - checkOpenConnections()); //Free SSH conns
             Serial.write(0x00); //DE LSB = 2048 max data per call
@@ -3896,7 +3527,6 @@ proccesscmd:
           byte connNum;
           byte result = sshOpen(btCommandData, uiCmdDataLen, &connNum);
           if (result == UNAPI_ERR_OK) {
-            filter_ssh_buffer_inplace(connNum, NULL, NULL, true);
             btCommandData[0] = connNum;
             SendResponse(btCommand, result, 1, btCommandData);
           } else if (result == SSH_ERR_UNKNOWN_HOST) {
@@ -4028,51 +3658,12 @@ proccesscmd:
         break;
 
         case SSH_AUTH_GET_CHALLENGE:
-        {
-          if (uiCmdDataLen < 1) {
-            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
-          } else {
-            byte prompts, echoFlags;
-            unsigned int chalLen;
-            // btCommandData[0] = conn number
-            // Reserve 2 bytes for response header (prompts, echoFlags)
-            byte result = sshAuthGetChallenge(
-                btCommandData[0], btCommandData + 2, MAX_CMD_DATA_LEN - 2,
-                &prompts, &echoFlags, &chalLen);
-            if (result == UNAPI_ERR_OK) {
-              btCommandData[0] = prompts;
-              btCommandData[1] = echoFlags;
-              SendResponse(btCommand, result, chalLen + 2, btCommandData);
-            } else if (result == UNAPI_ERR_BUFFER) {
-              btCommandData[0] = 0; // reserved
-              btCommandData[1] = 0; // reserved
-              btCommandData[2] = (byte)(chalLen & 0xFF);       // required size LSB
-              btCommandData[3] = (byte)((chalLen >> 8) & 0xFF); // required size MSB
-              SendResponse(btCommand, result, 4, btCommandData);
-            } else if (result == SSH_ERR_AUTH_TRY_OTHER) {
-              sshClose(btCommandData[0]);
-              SendResponse(btCommand, result, 0, 0);
-            } 
-            else {
-              SendResponse(btCommand, result, 0, 0);
-            }
-          }
-        }
-        break;
+          SendResponse(btCommand, UNAPI_ERR_NOT_IMP, 0, 0);
+          break;
 
         case SSH_AUTH_RESPOND:
-        {
-          if (uiCmdDataLen < 2) {
-            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
-          } else {
-            // btCommandData[0] = conn number
-            // btCommandData[1..] = response block
-            byte result = sshAuthRespond(
-                btCommandData[0], btCommandData + 1, uiCmdDataLen - 1);
-            SendResponse(btCommand, result, 0, 0);
-          }
-        }
-        break;
+          SendResponse(btCommand, UNAPI_ERR_NOT_IMP, 0, 0);
+          break;
 
         case SSH_ADD_KNOWN_HOST:
         {

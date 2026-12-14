@@ -267,25 +267,4 @@ enum SshSubsystems {
 #define SSH_CRED_USER_MAX 128
 #define SSH_CRED_SECRET_MAX 2048
 
-// State Machine States
-typedef enum {
-    STATE_TEXT,             // Plain text or standard control characters (\r, \n, \b)
-    STATE_ESC,              // Found ESC (\x1b)
-    STATE_CSI,              // Found CSI (ESC [)
-    STATE_SKIP_CSI,         // Discard state for unsupported CSI sequences (Xterm/Mouse)
-    STATE_SKIP_OSC,         // Discard state for OSC commands (Windows window titles)
-    STATE_OSC_EXPECT_ST     // In OSC, saw 0x1B, expect ST terminator (\)
-} parse_state_t;
-
-// Bundle all state variables into a single struct
-struct SshFilterState {
-    uint8_t carryover[128];
-    int carry_len;
-    parse_state_t state;
-    bool drop_sequence;
-    bool is_extended_color;
-    int current_param;
-    int prev_param;
-};
-
 #endif

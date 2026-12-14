@@ -266,7 +266,7 @@ Bit 0 is LSB of register L, bit 8 is LSB of register H.
 - Bit 9: Connection pool shared with built-in TCP/IP
 - Bit 10: Supports Public Key Authentication (when set, SSH_KEY_GEN and SSH_KEY_INFO are mandatory)
 - Bit 11: Supports Keyboard-Interactive Authentication
-- Bit 12: Supports non ANSI Escape Code filtering on PTY
+- Bit 12: Always set to 0
 - Bit 13: Supports host key verification
 - Bit 14: Supports Key Import/Export (SSH_KEY_IMPORT and SSH_KEY_EXPORT)
 - Bit 15: Always set to 0
@@ -278,12 +278,8 @@ a SSH connection the count of TCP/IP connections available in the UNAPI TCP/IP a
 and that the number of available SSH connections will decrease when opening a TCP/IP connection. On
 other hand, by using the TCP/IP functionality internally performance will be improved.
 
-The writer of this specification understand that for most people using PTY is the
-main reason to want SSH on a MSX. As such, I would recommend any developers of Implementations
-to support PTY and support non ANS Escape Code filtering. (SSH PTY Sessions to Linux and Windows terminals
-have several specific codes called OSC that are sent EVEN if we request an ANSI session, filtering
-those on MSX is a little bit CPU intensive, so offering to do this on the implementation helps
-for a better experience, this does not affect SSH BBS's)
+For most users, PTY is the main reason to want SSH on an MSX. Implementations
+should support PTY.
 
 Also, it is *strongly advised* to implement host key verification, after all SSH is all about
 security and for maximum security you *should* be looking at the other end public key finger print
@@ -327,20 +323,21 @@ specified in the parameters block. The format of this block is:
   - 0: PTY
   - 1: SFTP
   - 2: SCP
-  - 3: RAW
+  - 4: RAW
 - +7 (1): Flags:
   - bit 0: Authentication method (0 = password, 1 = public key). Ignored when bit 2 is set.
-  - bit 1: Anonymous Authentication. Cannot be combined with bit 2.
+  - bit 1: Anonymous Authentication. Cannot be combined with bit 0 (public key)
+    or bit 2 (keyboard-interactive).
   - bit 2: Keyboard-Interactive Authentication. When set, the connection enters the
     AuthChallenge state after the SSH handshake, and the application must complete
     authentication using SSH_AUTH_GET_CHALLENGE and SSH_AUTH_RESPOND.
-  - bit 3: Non ANSI Escape Code filtering on PTY (only for PTY subsystem)
+  - bit 3: Reserved for future use. Implementations ignore it.
   - bit 4: Host key verification. When set, the implementation checks the remote
     server's host key against the known hosts list after the SSH handshake. If the
     host key is unknown, SSH_ERR_UNKNOWN_HOST is returned along with a valid
     connection number, and the connection enters state 6 (HostUnknown). See the
     SSH_ERR_UNKNOWN_HOST error description below for more details.
-  - bits 5-7: Unused, must be zero
+  - bits 5-7: Reserved, must be zero
 
   The parameters block layout after the flags byte depends on the authentication method:
 
@@ -353,10 +350,6 @@ specified in the parameters block. The format of this block is:
     +8 (variable):
       - 0 to X: username, zero terminated
       - X to end: no credentials follow (the implementation uses the stored key pair)
-
-  For anonymous authentication (bit 1 = 1) and public key (bits 0-2 = 001):
-    +8 (variable):
-      - Two consecutive zero bytes (no username, no credentials)
 
   For keyboard-interactive (bit 2 = 1):
     +8 (variable):
@@ -383,9 +376,6 @@ or perform any subsystem-specific operations until authentication is completed v
 SSH_AUTH_GET_CHALLENGE and SSH_AUTH_RESPOND routines. The application must poll SSH_STATE
 to detect when authentication succeeds (state transitions to Connected) or fails (state
 transitions to Error).
-
-When Non ANSI Escape Code filtering on PTY is selected (flag bit 3 set), implementation
-will filter any received OSC escape codes on data received from PTY subsystems.
 
 When host key verification is selected (flag bit 4 set) the caller *MUST* ensure the
 parameters block has at least 44 bytes to be used. If SSH_ERR_UNKNOWN_HOST is returned,
@@ -417,7 +407,7 @@ support it (as indicated by the appropriate capability flag).
 - ERR_INV_PARAM
 
   - An invalid parameter was specified.
-  - An unused flag was set.
+  - A reserved flag was set (bits 5-7).
   - Zero was specified as the remote IP address.
 
 - ERR_NO_NETWORK
@@ -658,8 +648,8 @@ No incoming data is available.
 
 - Output:
   - A = Error code
-  - H = Number of prompts
-  - L = Echo flags (bit N set = echo the response for prompt N)
+  - B = Number of prompts
+  - C = Echo flags (bit N set = echo the response for prompt N)
   - BC = Number of bytes written to the buffer (or required size if ERR_BUFFER)
 
 This routine retrieves the current keyboard-interactive authentication challenge from
@@ -682,7 +672,7 @@ should be displayed (echoed) as it is typed. If bit N is set, the response to pr
 should be echoed; if cleared, the response should not be echoed (e.g., for passwords).
 
 If the supplied buffer is too small to hold the complete challenge data, ERR_BUFFER is
-returned, no data is consumed from the implementation's internal state, and HL returns
+returned, no data is consumed from the implementation's internal state, and BC returns
 the required buffer size. The caller may retry with a larger buffer. The application can
 determine the required size in advance by calling SSH_STATE while the connection is in
 AuthChallenge state, which returns the required buffer size in HL.
@@ -707,7 +697,7 @@ The connection is not in the AuthChallenge state.
 
 - ERR_BUFFER
 
-The supplied buffer is too small. HL returns the required size. No data is consumed;
+The supplied buffer is too small. BC returns the required size. No data is consumed;
 the caller may retry with a larger buffer.
 
 ---
@@ -818,7 +808,8 @@ is not in the HostUnknown (state 6) state.
 
 - ERR_BUFFER
 
-The known hosts list is full and no more entries can be added.
+Implementations with a fixed known-hosts list limit may return this error when
+the list is full. Implementations with an unbounded list do not return it.
 
 - ERR_NO_DATA
 
@@ -831,10 +822,6 @@ The key or password used to authenticate the session was not accepted.
 - SSH_ERR_PTY_REQ
 
 An error occurred while requesting a shell for PTY.
-
-- ERR_NO_CONN
-
-The connection could not be resumed (e.g., the remote server disconnected).
 
 ---
 
@@ -1127,6 +1114,8 @@ There is no PTY subsystem capability.
 
   - An invalid value was specified for the operation (C).
   - Zero was specified for rows or columns.
+
+---
 
 ### 4.5. SSH SFTP specific routines
 

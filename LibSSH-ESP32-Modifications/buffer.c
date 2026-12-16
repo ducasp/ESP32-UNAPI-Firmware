@@ -130,10 +130,10 @@ struct ssh_buffer_struct *ssh_buffer_new(void)
     }
 
     /*
-     * Preallocate 8192 bytes to avoid repeated realloc growth
+     * Preallocate 1024 bytes to avoid repeated realloc growth
      * that fragments the heap on memory-constrained devices.
      */
-    rc = ssh_buffer_allocate_size(buf, 8192 - 1);
+    rc = ssh_buffer_allocate_size(buf, 1024 - 1);
     if (rc != 0) {
         SAFE_FREE(buf);
         return NULL;

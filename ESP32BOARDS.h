@@ -55,10 +55,15 @@ enum SupportedBaudRates {
   BR859372 = 7
 };
 
-//Minimum free heap (8 bit capable) required to accept a new TLS connection.
-//The resident CA certificate/bundle is used by pointer (no per-connection
-//copy), so it is intentionally not added to this requirement.
-#define TLS_MIN_FREE_HEAP (48 * 1024)
+// Minimum free heap (8 bit capable) and largest free block required before
+// accepting a new TLS or SSH connection. For validated TLS the TLS values
+// apply after the resident CA cache is loaded; an unloaded cache is reserved
+// in the pre-load check. Insecure TLS skips the CA cache but uses the same
+// handshake headroom.
+#define TLS_MIN_FREE_HEAP (106 * 1024)
+#define TLS_MIN_LARGEST_BLOCK (80 * 1024)
+#define SSH_MIN_FREE_HEAP (120 * 1024)
+#define SSH_MIN_LARGEST_BLOCK (56 * 1024)
 
 //Uncomment ONLY the ESP Model you are targetting
 #define ESP32_C6

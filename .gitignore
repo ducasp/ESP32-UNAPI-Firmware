@@ -1,6 +1,7 @@
 # Local working notes / test artifacts (not published)
 AGENTS.md
 DIRECTCOMMANDTEST.TXT
+instrumentation_tests/
 
 # Local test keys and certificates (never commit)
 rsakey.pem

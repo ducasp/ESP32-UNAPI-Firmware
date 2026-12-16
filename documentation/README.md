@@ -94,6 +94,7 @@ Copyright (c) 2019 - 2026 Oduvaldo Pavan Junior ( ducasp@ gmail.com ) All rights
         15. [SSH_KEY_INFO](#cusshkeyinfo)
      4. [Vendor Commands](#uvendorcommands)
         1. [UDP_STATEX](#cuudpstatex)
+        2. [TELEMETRY](#cutelemetry)
 
 
 ## <a name="goals"></a> Introduction / Design Choices - Goals
@@ -1348,6 +1349,15 @@ Connection parameters:
 |          |                   | This part of response only exists if error code is 0                                                                                                                                                                                                                                 |
 | 4        | Connection Number | 1 byte value                                                                                                                                                                                                                                                                         |
 
+**ESP32 implementation note:** TLS and SSH connections share the four-connection
+pool. A TLS `TCPIP_TCP_OPEN` is admitted only with at least 106 KiB free heap and an
+80 KiB largest free block. Validated TLS checks this after reserving and loading the
+resident CA cache (58,480 bytes in the standard certificate set, kept until reset);
+insecure TLS skips the CA cache. Otherwise the command returns error 9 (`No free
+connections available`). A fresh reset can hold up to four TLS connections when each
+handshake working set is released before opening the next one. Mixed TLS/SSH capacity
+depends on the secured or insecure TLS mode, the resident CA cache and heap layout.
+
 #### <a name="cutcpclose"></a> TCPIP_TCP_CLOSE
 
 This command will close an existing TCP connection or all transient TCP connections.
@@ -1719,6 +1729,13 @@ Flags byte:
 | 48       | Terminator        | 0x00 (only present if error code is 132)                                                                                                                                                                                                                                             |
 
 When error code is 132, the response size is 45: connection number, 43 fingerprint characters, and the terminating NUL.
+
+**ESP32 implementation note:** TLS and SSH connections share the same four-slot pool.
+`SSH_OPEN` requires at least 120 KiB free heap and a 56 KiB largest free block,
+otherwise it returns error 127 (`SSH_ERR_NO_RSS`). A validated TLS CA cache
+(58,480 bytes) remains resident until reset and reduces the headroom available to
+later SSH sessions; insecure TLS does not load it. Mixed capacity therefore depends
+on the active TLS mode and heap fragmentation rather than a fixed SSH/TLS count.
 
 #### <a name="cusshclose"></a> SSH_CLOSE
 
@@ -2132,5 +2149,51 @@ described here. It can be polled as often as desired.
 
 When the datagram count is 0, the size and sender are returned as zero.
 
+#### <a name="cutelemetry"></a> TELEMETRY (ESP32 only, build-time optional)
 
+This is a vendor private command for diagnostic use. It returns a fixed-size snapshot
+of heap allocator counters, connection-pool state and runtime flags. The command and
+its implementation are compiled only when `ENABLE_TELEMETRY` is defined in
+`UNAPIESP.h`; comment that define out to build without it.
+
+*Input Parameters:* none
+
+*Command Structure:*
+
+| Position | Function          | Value                                                               |
+|:--------:| ----------------- | ------------------------------------------------------------------- |
+| 0        | CMD_BYTE          | 211                                                                 |
+| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB), must be 0x0000                             |
+
+*Response Structure:*
+
+| Position | Function      | Value                                                                                                       |
+|:--------:| ------------- | ----------------------------------------------------------------------------------------------------------- |
+| 0        | CMD_BYTE      | 211                                                                                                         |
+| 1        | Error Code    | 0 - Ok<br/>4 - Invalid parameters (input size not zero)                                                     |
+| 2 - 3    | Response Size | 16 bits value (MSB LSB), always 0x003C (60 bytes) when error code is 0                                     |
+| 4 - 63   | Payload       | 60-byte payload described below                                                                             |
+
+All multi-byte payload fields are little-endian.
+
+| Payload offset | Size | Field                                                                                                  |
+|---------------:|-----:|--------------------------------------------------------------------------------------------------------|
+| 0              | 1    | Schema version, currently 1                                                                            |
+| 1              | 1    | Flags: bit0 CA cache loaded, bit1 CA cache is bundle, bit2 `http_connected`, bit3 `bHTTPTransfer`, bit4 Wi-Fi on, bit5 SNTP OK, bits6-7 reserved |
+| 2              | 1    | `WiFi.status()` value                                                                                   |
+| 3              | 1    | `esp_reset_reason()` value                                                                              |
+| 4              | 4    | Uptime in milliseconds                                                                                  |
+| 8              | 4    | Total free heap, `MALLOC_CAP_8BIT`                                                                      |
+| 12             | 4    | Largest free heap block, `MALLOC_CAP_8BIT`                                                              |
+| 16             | 4    | Lifetime minimum free heap reported by `heap_caps_get_info`                                             |
+| 20             | 4    | Total allocated bytes reported by `heap_caps_get_info`                                                  |
+| 24             | 4    | Allocated block count                                                                                   |
+| 28             | 4    | Free block count                                                                                        |
+| 32             | 4    | Total block count                                                                                       |
+| 36             | 4    | Resident CA cache size in bytes, 0 when not loaded                                                      |
+| 40             | 4    | Loop-task stack high-water mark in bytes (`uxTaskGetStackHighWaterMark`)                                |
+| 44 - 47        | 4    | Connection state bytes for slots 1-4 (`btConnections`)                                                  |
+| 48 - 51        | 4    | Slot flags for slots 1-4: bit0 non-closed, bit1 client object, bit2 server object, bit3 SSH session, bit4 SSH channel, bit5 SSH pending approval, bit6 SSH pending hash, bit7 transient |
+| 52             | 4    | Total free heap, `MALLOC_CAP_DMA`                                                                       |
+| 56             | 4    | Largest free block, `MALLOC_CAP_DMA`                                                                    |
 

@@ -471,6 +471,12 @@ byte checkOpenConnections() {
   return count;
 }
 
+static bool heapHasHeadroom(size_t minFree, size_t minLargestBlock) {
+  multi_heap_info_t info;
+  heap_caps_get_info(&info, MALLOC_CAP_8BIT);
+  return info.total_free_bytes >= minFree && info.largest_free_block >= minLargestBlock;
+}
+
 void setUartSpeed(){
   Serial.flush();
   switch (stDeviceConfiguration.ucBaudRate) {
@@ -501,6 +507,68 @@ void setUartSpeed(){
       break;
   }
 }
+
+#ifdef ENABLE_TELEMETRY
+#define TELEMETRY_SCHEMA_VERSION 1
+#define TELEMETRY_PAYLOAD_LEN 60
+
+static void putU32LE(uint8_t *dst, uint32_t value) {
+  dst[0] = (uint8_t)(value & 0xff);
+  dst[1] = (uint8_t)((value >> 8) & 0xff);
+  dst[2] = (uint8_t)((value >> 16) & 0xff);
+  dst[3] = (uint8_t)((value >> 24) & 0xff);
+}
+
+static void buildTelemetryPayload(uint8_t *out) {
+  memset(out, 0, TELEMETRY_PAYLOAD_LEN);
+
+  multi_heap_info_t heapInfo;
+  heap_caps_get_info(&heapInfo, MALLOC_CAP_8BIT);
+  multi_heap_info_t dmaInfo;
+  heap_caps_get_info(&dmaInfo, MALLOC_CAP_DMA);
+
+  uint8_t flags = 0;
+  if (pCachedCACert) flags |= 0x01;
+  if (bCachedCACertIsBundle) flags |= 0x02;
+  if (http_connected) flags |= 0x04;
+  if (bHTTPTransfer) flags |= 0x08;
+  if (bWiFiOn) flags |= 0x10;
+  if (bSNTPOK) flags |= 0x20;
+
+  out[0] = TELEMETRY_SCHEMA_VERSION;
+  out[1] = flags;
+  out[2] = (uint8_t)WiFi.status();
+  out[3] = (uint8_t)esp_reset_reason();
+
+  putU32LE(&out[4], (uint32_t)millis());
+  putU32LE(&out[8], (uint32_t)heapInfo.total_free_bytes);
+  putU32LE(&out[12], (uint32_t)heapInfo.largest_free_block);
+  putU32LE(&out[16], (uint32_t)heapInfo.minimum_free_bytes);
+  putU32LE(&out[20], (uint32_t)heapInfo.total_allocated_bytes);
+  putU32LE(&out[24], (uint32_t)heapInfo.allocated_blocks);
+  putU32LE(&out[28], (uint32_t)heapInfo.free_blocks);
+  putU32LE(&out[32], (uint32_t)heapInfo.total_blocks);
+  putU32LE(&out[36], (uint32_t)uiCachedCACertSize);
+  putU32LE(&out[40], (uint32_t)uxTaskGetStackHighWaterMark(NULL));
+
+  for (uint8_t i = 0; i < 4; i++) {
+    out[44 + i] = btConnections[i];
+    uint8_t slotFlags = 0;
+    if (btConnections[i] != CONN_CLOSED) slotFlags |= 0x01;
+    if (ClientList[i] != NULL) slotFlags |= 0x02;
+    if (ServerList[i] != NULL) slotFlags |= 0x04;
+    if (sshSessions[i] != NULL) slotFlags |= 0x08;
+    if (sshChannels[i] != NULL) slotFlags |= 0x10;
+    if (sshPendingValid[i]) slotFlags |= 0x20;
+    if (sshPendingHashValid[i]) slotFlags |= 0x40;
+    if (btIsTransient[i]) slotFlags |= 0x80;
+    out[48 + i] = slotFlags;
+  }
+
+  putU32LE(&out[52], (uint32_t)dmaInfo.total_free_bytes);
+  putU32LE(&out[56], (uint32_t)dmaInfo.largest_free_block);
+}
+#endif
 
 void deviceHealth() {
   //wifiLedSet(!bLedStatus);
@@ -780,6 +848,26 @@ static bool ensureCACertCacheLoaded() {
   uiCachedCACertSize = size;
   bCachedCACertIsBundle = true;
   return true;
+}
+
+// Size needed to load the resident CA cache if it is not loaded yet, used to
+// pre-check TLS admission without allocating the cache on an insufficient heap.
+static size_t getCACertCacheRequiredBytes() {
+  if (pCachedCACert)
+    return 0;
+  const char *pemPaths[] = {"/ca.pem", "/cacert.pem"};
+  for (size_t i = 0; i < (sizeof(pemPaths) / sizeof(pemPaths[0])); i++) {
+    File f = FFat.open(pemPaths[i], "r");
+    if (!f) continue;
+    size_t size = f.size();
+    f.close();
+    if (size > 0) return size + 1;
+  }
+  File b = FFat.open("/certs.bin", "r");
+  if (!b) return 0;
+  size_t size = b.size();
+  b.close();
+  return size;
 }
 
 // Apply the resident CA certificate/bundle to a client. The buffer stays
@@ -1544,6 +1632,9 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
     if (btConnections[slot] == CONN_CLOSED) break;
   if (slot == 4) return UNAPI_ERR_NO_FREE_CONN;
 
+  if (!heapHasHeadroom(SSH_MIN_FREE_HEAP, SSH_MIN_LARGEST_BLOCK))
+    return SSH_ERR_NO_RSS;
+
   // Create SSH session
   ssh_session session = ssh_new();
   if (session == NULL) return SSH_ERR_NO_RSS;
@@ -2136,6 +2227,9 @@ void received_data_parser () {
           case TCPIP_UDP_SEND:
           case TCPIP_UDP_RCV:
           case CUSTOM_F_UDP_STATEX:
+#ifdef ENABLE_TELEMETRY
+          case CUSTOM_F_TELEMETRY:
+#endif
           case TCPIP_TCP_OPEN:
           case TCPIP_TCP_CLOSE:
           case TCPIP_TCP_ABORT:
@@ -2595,6 +2689,17 @@ proccesscmd:
               SendQuickResponse(btCommand,UNAPI_ERR_INV_PARAM);
           }
         break;
+#ifdef ENABLE_TELEMETRY
+        case CUSTOM_F_TELEMETRY:
+          if (uiCmdDataLen != 0)
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+          else
+          {
+            buildTelemetryPayload(btCommandData);
+            SendResponse(btCommand, UNAPI_ERR_OK, TELEMETRY_PAYLOAD_LEN, btCommandData);
+          }
+        break;
+#endif
         case CUSTOM_F_CONNECT_AP:
         {
           bool bSentRsp = false;
@@ -3023,15 +3128,24 @@ proccesscmd:
               {
                 if (btCMDPassive&4) //TLS?
                 {
-                  // TLS can use any free pool slot on ESP32, but only when there
-                  // is enough free heap for the TLS context and buffers. The CA
-                  // certificate/bundle is referenced by pointer by the core
-                  // (esp_crt_bundle_set does not copy it), so it must not be
-                  // added to the requirement again.
+                  // TLS can use any free pool slot and may coexist with SSH.
+                  // Admit only with enough free heap and a large enough block
+                  // for the handshake. For validated TLS also reserve and load
+                  // the resident CA cache before checking the post-load floor.
                   bool bValidateCert = (btCMDPassive&8) != 0;
-                  if (bValidateCert)
-                    ensureCACertCacheLoaded();
-                  if ((checkOpenConnections()>=4) || (heap_caps_get_free_size(MALLOC_CAP_8BIT) < TLS_MIN_FREE_HEAP))
+                  bool bHeadroomOk = false;
+                  if (checkOpenConnections()<4)
+                  {
+                    size_t certReserve = bValidateCert ? getCACertCacheRequiredBytes() : 0;
+                    bHeadroomOk = heapHasHeadroom(TLS_MIN_FREE_HEAP + certReserve, TLS_MIN_LARGEST_BLOCK);
+                    if (bHeadroomOk && bValidateCert)
+                    {
+                      ensureCACertCacheLoaded();
+                      bHeadroomOk = (pCachedCACert != NULL) &&
+                                    heapHasHeadroom(TLS_MIN_FREE_HEAP, TLS_MIN_LARGEST_BLOCK);
+                    }
+                  }
+                  if (!bHeadroomOk)
                     SendResponse(btCommand,UNAPI_ERR_NO_FREE_CONN,0,0);
                   else
                   {

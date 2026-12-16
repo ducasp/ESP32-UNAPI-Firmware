@@ -10,8 +10,14 @@ versions are kept in `ARCHIVE/5.8.0/`.
 
 ## Files
 
-- `buffer.c`: preallocates 8192 bytes instead of 64 in `ssh_buffer_new()`,
-  avoiding repeated realloc growth on small heaps.
+- `buffer.c`: preallocates 1024 bytes instead of upstream's 64 in
+  `ssh_buffer_new()`. Variants of 8192, 4096, 2048 and 1024 bytes were tested
+  with the firmware telemetry harness; 1024 gave the best SSH floor,
+  post-close largest-block recovery and cycle stability while still handling
+  HTOP and a 200 KB output burst without errors. The smaller preallocation
+  reduces both the persistent per-session buffers and transient handshake
+  buffers; buffers that need more space still grow through realloc up to the
+  16 KB maximum.
 - `packet_crypt.c`: encrypts in place and removes the per-packet
   `calloc()`/`free()` buffer.
 - `socket.c`: reads into a stack buffer and appends with
@@ -40,7 +46,7 @@ and `mbedtls/gcm.h` out of the public include path.
 SHA-256:
 
 ```text
-020bb8d96dff949ac19fa0ab6dae00968bb49a99dbf34f469aabcb53cbccf565  buffer.c
+5a1049529fed163dd97232e6a346e1ef538ae28ccfe1041ac4d337b5e784450f  buffer.c
 c84c12a7fb93836c1d138f0dc7a062ab2a284f90e20724b042780010a0f538c2  packet_crypt.c
 c099c0444705b46fa85e72817d0c608a21afaa1285869e6e6e130f5514a99949  socket.c
 ```
@@ -48,7 +54,8 @@ c099c0444705b46fa85e72817d0c608a21afaa1285869e6e6e130f5514a99949  socket.c
 Notes for 5.10.0:
 
 - `buffer.c` keeps upstream's `#ifndef BUFFER_SIZE_MAX` wrapper and changes the
-  initial allocation from 64 to 8192 bytes.
+  initial allocation from 64 to 1024 bytes (measured replacement for the
+  previous 8192-byte preallocation).
 - `packet_crypt.c` is unchanged upstream; the patched file applies directly.
 - `socket.c` also has upstream's fork error handling in
   `ssh_socket_connect_proxycommand()`. The fragmentation patch only changes

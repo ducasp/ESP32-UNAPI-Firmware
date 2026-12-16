@@ -58,6 +58,10 @@ struct ESPConfig {
   unsigned char ucManualDNS2[4];
 };
 
+// Enable the ESP32-only runtime telemetry vendor command (211).
+// Comment this define out to exclude the command and its implementation.
+//#define ENABLE_TELEMETRY
+
 enum CommandTypes {
   NO_COMMAND = 0,
   QUICK_COMMAND = 1,
@@ -123,6 +127,9 @@ enum CustomFunctions {
 // (0x7F to 0xFF is reserved for these and SSH UNAPI commands)
 enum CustomVendorFunctions {
   CUSTOM_F_UDP_STATEX = 210 //Non destructive UDP datagram peek
+#ifdef ENABLE_TELEMETRY
+  , CUSTOM_F_TELEMETRY = 211 // Structured runtime memory/connection telemetry
+#endif
 };
 
 // MUST NEVER GO BEYOND 33 for standard TCP-IP UNAPI functions

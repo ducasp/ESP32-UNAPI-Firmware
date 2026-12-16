@@ -60,9 +60,25 @@
 
 [4.6. SSH SCP specific routines](#46-ssh-scp-specific-routines)
 
+[4.6.1. SSH_SCP_OPEN: Open a remote file for SCP transfer](#461-ssh_scp_open-open-a-remote-file-for-scp-transfer)
+
+[4.6.2. SSH_SCP_READ: Read data from an open SCP file](#462-ssh_scp_read-read-data-from-an-open-scp-file)
+
+[4.6.3. SSH_SCP_WRITE: Write data to an open SCP file](#463-ssh_scp_write-write-data-to-an-open-scp-file)
+
+[4.6.4. SSH_SCP_CLOSE: Close the current SCP file](#464-ssh_scp_close-close-the-current-scp-file)
+
 [4.7. Usage examples](#47-usage-examples)
 
 [4.7.1. Keyboard-interactive authentication example](#471-keyboard-interactive-authentication-example)
+
+[4.7.2. SCP receive, single file](#472-scp-receive-single-file)
+
+[4.7.3. SCP receive, multiple files](#473-scp-receive-multiple-files)
+
+[4.7.4. SCP send, single file](#474-scp-send-single-file)
+
+[4.7.5. SCP send, multiple files](#475-scp-send-multiple-files)
 
 ## 1. Introduction
 
@@ -70,81 +86,71 @@ MSX-UNAPI is a standard procedure for defining, discovering and using new APIs
 (Application Program Interfaces) for MSX computers. The MSX-UNAPI specification is
 described [MSX%20UNAPI%20specification%201.1.md](./MSX%20UNAPI%20specification%201.1.md).
 
-This document describes an UNAPI compliant API intended for software that implements
-SSH protocol and subsystems, that is, software that provides a secure network protocol.
-The functionality provided by this API is focused mainly on communicating with other
-computers by using PTY subsystem. This specification might be expanded later to allow
-other subsystems like SCP and SFTP.
+This document describes an UNAPI-compliant API for software that implements the SSH
+protocol and its subsystems; that is, software that provides a secure network protocol.
+The API focuses mainly on communicating with other computers through the PTY subsystem.
+SCP is defined in section 4.6; SFTP is reserved for a future revision.
 
-The intended client software applications for this API are networking related applications
-such as SSH PTY terminal. This document is targeted at both developers of SSH UNAPI
-implementations, and developers of client applications for these implementations.
+The main client applications for this API are networking tools such as an SSH PTY
+terminal. This document is aimed at both developers of SSH UNAPI implementations and
+developers of client applications that use them.
 
 ### 1.1. Design goals
 
 There were two main goals when designing this specification:
 
-- *Simplicity*. This specification's intent is to provide the simplest API that will allow
-to develop useful SSH related applications for MSX computers.
+- *Simplicity*. The goal is the simplest API that still allows useful SSH applications
+on MSX computers.
 
-- *Modularity*. Most of the capabilities provided by this API are optional, and there
-are means to get information about which capabilities are supported by a given
-implementation. This allows to create from minimal to complete
-implementations, as well as providing a clean way to develop an implementation
-in an incremental way.
+- *Modularity*. Most capabilities in this API are optional, and implementations can
+report which ones they support. Implementations can range from minimal to complete and
+can be built up incrementally.
 
 ### 1.2. Specification scope
 
-In order to achieve the simplicity goal, this specification deals with the most basic
-capabilities required in order to develop SSH networking applications. These capabilities
-are:
+To keep the API simple, this specification covers the basic capabilities needed for SSH
+networking applications:
 
-- Openning a SSH connections.
-- Communicating via subsystems implemented.
-- RAW Communication without any subsystem.
+- Opening an SSH connection.
+- Communicating through implemented subsystems.
+- RAW communication without a subsystem.
 
 ### 1.3. Modularity
 
-In order to achieve the modularity goal, most of the capabilities defined in this
-specification are optional; implementations may choose to implement the full
-specification, or only a subset of it. Of course, the less capabilities are implemented by a
-given implementation, the greater are the chances that a particular client application will
-not work with it, especially the most basic capabilities. For example, an implementation
-not providing any support for PTY subsystem will not be very useful; on the other hand,
-an implementation that supports PTY but does not support keyboard-interactive
-authentication will probably still work fine with most client applications.
+Most capabilities defined in this specification are optional; implementations may cover
+the full specification or only part of it. The fewer capabilities an implementation
+provides, the more likely a client application is to fail, especially when a basic
+capability is missing. An implementation without PTY support will not be very useful;
+one that supports PTY but not keyboard-interactive authentication will probably still
+work with most clients.
 
-The modularity feature is implemented in two ways:
+Modularity works in two ways:
 
-1. There is a routine, [SSH_GET_CAPAB](#412-ssh_get_capab-get-information-about-the-ssh-capabilities-and-features), that returns a
-"capabilities vector". This vector holds one bit for each capability that is defined
-in this specification; when the bit is set it means that the capability is
-implemented.
-2. All routines defined in this specification return an error code in register A. One of
-these codes is "Not implemented", and is returned whenever a routine related to
-an unimplemented capability is invoked (certain routines return this error or not
-depending on the input parameters).
+1. The routine [SSH_GET_CAPAB](#412-ssh_get_capab-get-information-about-the-ssh-capabilities-and-features) returns a
+"capabilities vector" with one bit for each capability defined in this specification.
+A set bit means the capability is implemented.
+2. All routines defined in this specification return an error code in register A. One
+of these codes is `ERR_NOT_IMP`, returned when a routine for an unimplemented capability
+is invoked (some routines return it only for certain input parameters).
 
-For more details on which routines can be invoked (and how) depending on the
-supported capabilities, see the routines descriptions themselves.
+Each routine description gives more details on which routines can be invoked, and how,
+depending on the supported capabilities.
 
 ## 2. API identifier and version
 
-The API identifier for the specification described in this document is: "SSH" (without
-the quotes). Remember that per the UNAPI specification, API identifiers are caseinsensitive.
-The SSH API version described in this document is 1.0. This is the API specification
-version that the mandatory implementation information routine must return in DE (see
+The API identifier for the specification described in this document is "SSH" (without
+the quotes). Per the UNAPI specification, API identifiers are case-insensitive.
+The SSH API version described in this document is 1.0. The mandatory implementation
+information routine must return this version in DE (see
 [UNAPI_GET_INFO](#411-unapi_get_info-obtain-the-implementation-name-and-version)).
 
 ## 3. Error codes
 
-All routines defined in this specification return an error code in register A. This section
-lists all the possible error codes; the numeric value, a mnemonic and a short description
-is provided for each one. Each routine description has an errors section which explains
-with detail which error codes can be returned for that routine, and for which reasons is
-each one returned. Return codes are shared with TCP/IP UNAPI specification since SSH is a
-network protocol on top of TCP/IP. Any future SSH specific error codes will use the range
-of 127 to 255.
+All routines defined in this specification return an error code in register A. This
+section lists all error codes with their numeric value, mnemonic, and a short
+description. Each routine description lists the error codes that routine can return
+and when. Return codes are shared with the TCP/IP UNAPI specification because SSH runs
+on top of TCP/IP. Future SSH-specific error codes use the range 127 to 255.
 
 | Code | Mnemonic               | Description                                                                     |
 | ---- | ---------------------- | ------------------------------------------------------------------------------- |
@@ -156,39 +162,40 @@ of 127 to 255.
 | 6    | ERR_INV_IP             | Invalid IP address                                                              |
 | 9    | ERR_NO_FREE_CONN       | No free connections available                                                   |
 | 10   | ERR_CONN_EXISTS        | Connection already exists                                                       |
-| 11   | ERR_NO_CONN            | Connection does not exists                                                      |
+| 11   | ERR_NO_CONN            | Connection does not exist                                                       |
 | 12   | ERR_CONN_STATE         | Invalid connection state                                                        |
 | 13   | ERR_BUFFER             | Insufficient output buffer space                                                |
 | 15   | ERR_INV_OPER           | Invalid operation                                                               |
 | 127  | SSH_ERR_NO_RSS         | Not enough memory to create a new session                                       |
-| 128  | SSH_ERR_INV_KEY        | The key used as password is invalid format                                      |
-| 129  | SSH_ERR_PWD            | The key or password used to authenticate session was not accepted.              |
+| 128  | SSH_ERR_INV_KEY        | The key used as a password has an invalid format                               |
+| 129  | SSH_ERR_PWD            | The key or password used to authenticate the session was not accepted          |
 | 130  | SSH_ERR_PTY_REQ        | An error occurred while requesting a shell for PTY                              |
 | 131  | SSH_ERR_AUTH_TRY_OTHER | The remote server denied the requested authentication mode                      |
 | 132  | SSH_ERR_UNKNOWN_HOST   | The remote server's host key could not be verified against the known hosts list |
 | 133  | SSH_ERR_NO_KEY         | No key pair has been loaded or generated                                     |
 | 134  | SSH_ERR_KEY_INV_DATA   | The imported key data is invalid or in an unsupported format                 |
 | 135  | SSH_ERR_BUSY           | The implementation cannot accept a new SSH_OPEN because another connection is pending host key approval. Close or resolve the pending connection first. |
+| 136  | SSH_ERR_FILE_NOT_FOUND | The remote file does not exist                                                   |
+| 137  | SSH_ERR_FILE_PERM      | Access to the remote file is denied                                              |
+| 138  | SSH_ERR_FILE_IO        | Remote file transfer or SCP protocol error                                      |
 
 ## 4. API routines
 
-This version of the SSH API consists of routines that enables usage of PTY, RAW, and
-in futre also other subsystems, which are described below. API implementations may define
+This version of the SSH API defines routines for the PTY, RAW, and SCP subsystems.
+The SFTP subsystem is reserved for a future revision. API implementations may define
 their own additional implementation-specific routines, as described in the MSX-UNAPI
 specification.
 
-Routines are grouped in subsections by related behavior. Useful information concerning
-all the routines on a given subsection is provided at the beginning of each subsection.
-Some routines exchange data with the client application by using a memory buffer. Per
-the UNAPI specification, implementations may not allow the destination address to be a
-page 1 address (in the range 4000h-7FFFh). Client software should not use this range as
-destination address when invoking these routines, in order to correctly interoperate with
-such implementations.
+Routines are grouped into subsections by related behavior. Each subsection begins with
+useful information about its routines. Some routines exchange data with the client
+application through a memory buffer. The UNAPI specification allows implementations to
+reject buffers in page 1 (4000h-7FFFh), so client software should not use that range
+for destination buffers.
 
 ### 4.1. Information gathering routines
 
-These routines allow to obtain various information about the implementation capabilities,
-working parameters, and current state.
+These routines provide information about the implementation's capabilities, working
+parameters, and current state.
 
 ### 4.1.1. UNAPI_GET_INFO: Obtain the implementation name and version
 
@@ -224,32 +231,27 @@ This routine never fails. ERR_OK is always returned.
 - Output:
     -  A = Error code
 
-    When information block 1 requested:
+    When information block 1 is requested:
 
     - HL = Capabilities flags
     - B = Maximum simultaneous SSH connections supported
     - C = Free SSH connections currently available
-    - DE = Maximum data size for command data in SSH functions (SSH_SEND, SSH_RCV, SSH_KEY_EXPORT, SSH_KEY_IMPORT, and any future data-transfer function). When a caller specifies a larger size in HL, the implementation uses the lower of the two values. (0 = no documented limit)
+    - DE = Maximum data size for command data in SSH functions (SSH_SEND, SSH_RCV, SSH_SCP_READ, SSH_SCP_WRITE, SSH_KEY_EXPORT, SSH_KEY_IMPORT, and any future data-transfer function). When a caller specifies a larger size in HL, the implementation uses the lower of the two values. (0 = no documented limit)
 
-    Other information blocks are not currently supported in this specification. There is
-    a provision for multiple blocks just in case those are needed in future.
+    No other information blocks are defined yet; the block index leaves room for adding
+    them later.
 
-As explained in ["Modularity"](#13-modularity), the SSH UNAPI specification is modular, meaning that
-implementators may choose to include only a certain funcionality subset in the
-developed implementations. This is the routine that gives information about the
-capabilities actually available in the implementation in which it is invoked. It also
-provides information about other implementation working parameters that may be useful
-for client applications.
+As explained in ["Modularity"](#13-modularity), the SSH UNAPI specification is modular:
+implementations may provide only a subset of its functionality. This routine reports the
+capabilities actually available in a given implementation, along with working parameters
+that may be useful to client applications.
 
-The **capabilities flags** is the most important piece of information, and should be
-retrieved by all client applications at startup time, before trying to actually perform any
-SSH related operation. It consists of a bitfield in which each bit is associated to one of
-the capabilities provided by the routines described in this specification. When the bit is
-one, the capability is available, and client applications can safely invoke the routines that
-provide the capability. When the bit is zero, the capability is not implemented, and trying
-to invoke any of the associated routines will result in the routine returning a
-ERR_NOT_IMP error code. (Some routines depend on a given capability or not depending
-on the input parameters; more details are given on each routine description).
+Client applications should retrieve the capabilities flags at startup, before doing any
+SSH operation. The flags form a bitfield with one bit for each capability defined by this
+specification. A set bit means the capability is available and the client can invoke the
+routines that provide it. A clear bit means the capability is not implemented, and
+calling an associated routine returns ERR_NOT_IMP. Some routines depend on a capability
+only for certain input parameters; each routine description gives the details.
 
 The set of capabilities flags returned when information block 1 is requested is as follows.
 Bit 0 is LSB of register L, bit 8 is LSB of register H.
@@ -271,23 +273,23 @@ Bit 0 is LSB of register L, bit 8 is LSB of register H.
 - Bit 14: Supports Key Import/Export (SSH_KEY_IMPORT and SSH_KEY_EXPORT)
 - Bit 15: Always set to 0
 
-Note that SSH might be implemented on the same device that already supports TCP/IP UNAPI. In such
-case capabilities bit 8 will be set. If not set, you need a TCP/IP UNAPI device so the SSH solution
-can connect and communicate over network. If built-in, and bit 9 is set, this means that when opening
-a SSH connection the count of TCP/IP connections available in the UNAPI TCP/IP adapter will decrease
-and that the number of available SSH connections will decrease when opening a TCP/IP connection. On
-other hand, by using the TCP/IP functionality internally performance will be improved.
+SSH can be implemented on a device that already provides TCP/IP UNAPI; in that case
+capability bit 8 is set. When bit 8 is clear, the SSH implementation needs a separate
+TCP/IP UNAPI device to communicate over the network. If bit 8 is set and bit 9 is also
+set, opening an SSH connection reduces the number of free TCP/IP connections, and
+opening a TCP/IP connection reduces the number of free SSH connections. Using the
+built-in TCP/IP stack internally improves performance.
 
-For most users, PTY is the main reason to want SSH on an MSX. Implementations
-should support PTY.
+For most users, PTY is the main reason to want SSH on an MSX. Implementations should
+support PTY.
 
-Also, it is *strongly advised* to implement host key verification, after all SSH is all about
-security and for maximum security you *should* be looking at the other end public key finger print
-and validating it, to avoid Man In The Middle attacks.
+It is also *strongly advised* to implement host key verification. After all, SSH is about
+security, and for maximum security you *should* check the public key fingerprint of the
+other end to avoid Man In The Middle attacks.
 
-Notice that SSH is unfeasible only using MSX host capabilities (i.e.: z80 or R800 processor), so
-it is expected that ALL SSH implementations will have some sort of hardware acceleration. Ideally
-all should be offloaded to the hardware.
+SSH is not feasible using only MSX host capabilities (i.e., a Z80 or R800 processor), so
+it is expected that ALL SSH implementations use some form of hardware acceleration.
+Ideally, all of it should be offloaded to hardware.
 
 **ERROR CODES**
 
@@ -295,20 +297,20 @@ all should be offloaded to the hardware.
 
 The requested information block has been returned.
 
-- ERR_INV_PAR
+- ERR_INV_PARAM
 
 Invalid information block index specified.
 
 ### 4.2. SSH common routines
 
-Those are routines that are either used for all subsystems (OPEN, CLOSE, ADD_KNOWN_HOST,
-AUTH_GET_CHALLENGE, AUTH_RESPOND) or relevant for more than one subsystem (STATE, SEND, RCV).
+The routines in this section are used by all subsystems (OPEN, CLOSE, ADD_KNOWN_HOST,
+AUTH_GET_CHALLENGE, AUTH_RESPOND) or by more than one subsystem (STATE, SEND, RCV).
 
 #### 4.2.1. SSH_OPEN: Open an SSH client connection
 
 - Input:
   - A = 2
-  - HL = Address of the parameters block *(at least 44 bytes long block is recommended)*
+  - HL = Address of the parameters block *(a block of at least 44 bytes is recommended)*
 
 - Output:
   - A = Error code
@@ -357,17 +359,21 @@ specified in the parameters block. The format of this block is:
       - X to end: no password or key follows (only the username is provided)
 
   When flag bit 4 (host key verification) is set, make sure the parameters block has
-  *AT LEAST* 44 bytes available as implementation may write host key fingerprint on it.
+  *AT LEAST* 44 bytes available, as the implementation may write the host key fingerprint
+  into it.
 
 This routine initiates the SSH connection process. The implementation must establish a
 TCP connection to the specified remote IP address and port, perform the SSH handshake,
 and authenticate using the provided credentials.
-Once the SSH session is established and a channel is open, all operations needed for the
-requested subsystem are performed, i.e.: for PTY, a pseudo-terminal (PTY) is requested
-with the terminal type and window size previously set via SSH_TERM_TYPE and SSH_WIN_SIZE
-(or the defaults), and then a remote shell is started.
-Data can then be exchanged using SSH_SEND and SSH_RCV for PTY and RAW connections.
-For SFTP and SCP subsystems, use the dedicated functions described in their respective sections.
+Once the SSH session is established, all operations needed for the requested subsystem
+are performed. For PTY, a channel is opened, a pseudo-terminal (PTY) is requested with the
+terminal type and window size previously set via SSH_TERM_TYPE and SSH_WIN_SIZE (or the
+defaults), and then a remote shell is started. Data can then be exchanged using SSH_SEND
+and SSH_RCV for PTY and RAW connections.
+For SFTP and SCP subsystems, use the dedicated functions described in their respective
+sections. For an SCP connection, SSH_OPEN performs the connection, handshake, and
+authentication only; the first SSH_SCP_OPEN call starts the file transfer. SSH_SEND and
+SSH_RCV cannot be used on an SCP connection.
 
 When keyboard-interactive authentication is selected (flag bit 2 set), the authentication
 process does not complete within SSH_OPEN. Instead, after the SSH handshake the connection
@@ -378,11 +384,11 @@ to detect when authentication succeeds (state transitions to Connected) or fails
 transitions to Error).
 
 When host key verification is selected (flag bit 4 set) the caller *MUST* ensure the
-parameters block has at least 44 bytes to be used. If SSH_ERR_UNKNOWN_HOST is returned,
-the implementation writes the 44 bytes Base64 Encode of the SHA-256 hash of the remote
-server's public key into the parameter block (from it's start, overwriting any parameters),
-implementations are responsible for calculating the hash, Base64 Encode it and make the
-result a NULL terminated string that has the padding removed.
+parameters block has at least 44 usable bytes. If SSH_ERR_UNKNOWN_HOST is returned, the
+implementation writes the Base64-encoded SHA-256 hash of the remote server's public key
+into the parameter block from its start, overwriting any parameters. It calculates the
+hash, Base64-encodes it, removes the padding, and writes the result as a NUL-terminated
+string.
 
 When public key authentication is requested (flag bit 0 = 1), the implementation
 authenticates using the key pair previously generated with SSH_KEY_GEN or imported
@@ -400,9 +406,9 @@ The SSH connection has been initiated. The returned connection number is valid.
 
 - ERR_NOT_IMP
 
-The implementation does not support the requested subsystem, or, public key or
-keyboard-interactive authentication was requested but the implementation does not
-support it (as indicated by the appropriate capability flag).
+The implementation does not support the requested subsystem, or public key or
+keyboard-interactive authentication was requested but is not supported (see the
+corresponding capability flag).
 
 - ERR_INV_PARAM
 
@@ -438,7 +444,7 @@ The key to be used as password is not in a valid format.
 
 - SSH_ERR_PWD
 
-The key or password used to authenticate session was not accepted.
+The key or password used to authenticate the session was not accepted.
 
 - SSH_ERR_PTY_REQ
 
@@ -472,7 +478,7 @@ of the following actions:
 
 - **Accept the host**: Call SSH_ADD_KNOWN_HOST with the connection number.
   The implementation persists the cached hash to the known hosts list, then resumes
-  the connection — authentication, channel opening and subsystem setup are carried
+  the connection: authentication, channel opening, and subsystem setup are carried
   out using the credentials from the original SSH_OPEN call. The connection
   transitions to Connected (state 3) on success, or to Error (state 4) on failure.
 
@@ -491,8 +497,9 @@ of the following actions:
   - A = Error code
 
 This routine closes the specified SSH connection. The SSH session is terminated, and
-the connection number is freed. This routine is valid in any connection state,
-including AuthChallenge (state 5) and HostUnknown (state 6).
+the connection number is freed. If an SCP file is open on the connection, it is aborted
+and cleaned up. This routine is valid in any connection state, including AuthChallenge
+(state 5) and HostUnknown (state 6).
 
 **ERROR CODES**
 
@@ -522,15 +529,15 @@ This routine returns information about the current state of an open SSH connecti
 The **connection state** value encodes the current state of the SSH session. It will be
 one of the following values:
 
-- 0: Closed — No SSH session exists for this connection number
-- 1: Connecting — The underlying TCP connection is being established
-- 2: Authenticating — TCP connected, SSH handshake and authentication in progress
-- 3: Connected — SSH session established, channel open, data can be exchanged
-- 4: Error — An error occurred during connection, authentication, or data exchange
-- 5: AuthChallenge — SSH session handshake completed. The remote server has sent a
+- 0: Closed. No SSH session exists for this connection number
+- 1: Connecting. The underlying TCP connection is being established
+- 2: Authenticating. TCP connected, SSH handshake and authentication in progress
+- 3: Connected. SSH session established, channel open, data can be exchanged
+- 4: Error. An error occurred during connection, authentication, or data exchange
+- 5: AuthChallenge. SSH session handshake completed. The remote server has sent a
   keyboard-interactive authentication challenge. The application must retrieve it via
   SSH_AUTH_GET_CHALLENGE and respond via SSH_AUTH_RESPOND.
-- 6: HostUnknown — SSH handshake completed but the remote server's host key was not
+- 6: HostUnknown. SSH handshake completed but the remote server's host key was not
   found in the known hosts list. The application must either accept the host key via
   SSH_ADD_KNOWN_HOST (which resumes the connection) or close the connection via
   SSH_CLOSE.
@@ -538,8 +545,8 @@ one of the following values:
 The meaning of the **HL** register depends on the connection state:
 
 - States 0-2, 4 (Closed, Connecting, Authenticating, Error): Ignore
-- State 3 (Connected): HL = Number of total available incoming bytes that can be
-  retrieved by using the SSH_RCV routine.
+- State 3 (Connected): For PTY and RAW connections, HL = Number of total available
+  incoming bytes that can be retrieved by using the SSH_RCV routine. For SCP, HL = 0.
 - State 5 (AuthChallenge): HL = Buffer size required to call SSH_AUTH_GET_CHALLENGE.
   The application should allocate a buffer of at least this size before calling
   SSH_AUTH_GET_CHALLENGE.
@@ -569,8 +576,8 @@ There is no SSH connection open with the specified number.
   - A = Error code
 
 This routine sends data to the SSH channel associated with the specified connection.
-This works for PTY and RAW subsystems. For other subsystems use only the functions
-designated for it.
+This works for PTY and RAW subsystems. For SFTP and SCP connections, use only the
+functions designated for the subsystem; this routine returns ERR_CONN_STATE.
 
 The implementation will use the lowest value between the maximum data size (returned
 by SSH_GET_CAPAB in DE) and the data length provided by the caller in HL.
@@ -609,8 +616,8 @@ Insufficient buffer space to queue the data for sending.
   - BC = Number of bytes actually retrieved
 
 This routine retrieves incoming data from the SSH channel associated with the specified
-connection. This works for PTY and RAW subsystems. For other subsystems use only the
-functions designated for it.
+connection. This works for PTY and RAW subsystems. For SFTP and SCP connections, use only
+the functions designated for the subsystem; this routine returns ERR_CONN_STATE.
 
 The maximum number of bytes that can be retrieved is specified in HL. The actual number
 of bytes retrieved is returned in BC. The implementation will use the lowest value between
@@ -784,7 +791,7 @@ from where it was suspended:
 4. If a subsystem was requested (PTY, RAW, etc.), the subsystem setup is performed.
 
 After a successful call, the connection transitions to **Connected** (state 3)
-and is ready for data exchange using SSH_SEND and SSH_RCV, exactly as if
+and is ready for use as described for the selected subsystem, exactly as if
 SSH_OPEN had returned ERR_OK directly.
 
 If any step fails, an appropriate error code is returned and the connection
@@ -991,8 +998,8 @@ Insufficient buffer space to accumulate the key data.
 
 This routine returns information about the currently stored key pair.
 
-If DE = 0, the routine purely queries key presence: ERR_OK is returned and bit 0 of
-B indicates whether a key pair is stored.
+If DE = 0, the routine only checks whether a key pair is stored: ERR_OK is returned and
+bit 0 of B indicates the result.
 
 If DE is not zero and a key pair is stored, the routine writes the unpadded Base64
 SHA-256 public key fingerprint as a null-terminated string to the buffer. The buffer
@@ -1123,58 +1130,276 @@ To be defined in a future revision
 
 ### 4.6. SSH SCP specific routines
 
-To be defined in a future revision
+These routines move one remote file at a time over an SSH connection opened with
+subsystem 2 (SCP). SSH_OPEN establishes and authenticates the SSH session; SSH_CLOSE
+ends it. SSH_SCP_OPEN and SSH_SCP_CLOSE open and close one remote file. After
+SSH_SCP_CLOSE, the SSH connection stays open and may sit idle until the next file is
+opened or the connection is closed.
+
+SCP has no directory listing, attribute query, seek, or resume support. The path passed
+to SSH_SCP_OPEN names one remote file. A client that needs several files repeats the
+open, transfer, and close sequence over the same SSH connection. Wildcard expansion and
+recursive directory transfer are outside this version of the API.
+
+Capability bit 2 in SSH_GET_CAPAB must be set only when all routines in this section are
+available. If the bit is clear, these routines return ERR_NOT_IMP.
+
+#### 4.6.1. SSH_SCP_OPEN: Open a remote file for SCP transfer
+
+- Input:
+  - A = 16
+  - B = Connection number
+  - C = Transfer flags:
+    - bit 0: 0 = send file from the MSX to the remote host, 1 = receive file from the remote host
+    - bits 1-7: Reserved, must be zero
+  - HL = Address of the SCP parameter block
+
+The parameter block is laid out as follows:
+
+- +0 (8): File size, 64-bit unsigned value, least significant byte first
+  - Send: input. Exact number of bytes the client will send.
+  - Receive: output. Filled by the implementation with the size reported by the remote host.
+- +8 (2): Unix permission mode, 16-bit value, least significant byte first
+  - Send: input. Permission mode requested for the remote file. If zero, the implementation uses its default mode.
+  - Receive: output. Filled by the implementation with the mode reported by the remote host.
+- +10 (variable): Remote path, zero-terminated string
+  - Send: input. Complete remote destination path.
+  - Receive: input. Complete remote source path.
+
+The remote path is passed to the SCP side on the remote host. It must use the syntax
+accepted by that host and its SCP implementation; MSX-DOS file names and paths are not
+translated. The routine does not modify the path string.
+
+On success, one SCP file is open on the connection in the selected direction. A
+connection can have only one SCP file open at a time. For a send operation, the client
+must write exactly the number of bytes declared in the file size field. For a receive
+operation, the size and mode fields are filled before the routine returns.
+
+**ERROR CODES**
+
+- ERR_OK
+
+The file has been opened.
+
+- ERR_NOT_IMP
+
+The SCP subsystem capability is not available.
+
+- ERR_NO_CONN
+
+There is no SSH connection open with the specified number.
+
+- ERR_CONN_STATE
+
+The connection is not in the Connected state (state 3), or an SCP file is already open
+on this connection.
+
+- ERR_INV_PARAM
+
+Reserved flag bits are set, or the remote path is empty.
+
+- SSH_ERR_NO_RSS
+
+There is not enough memory to open the file transfer.
+
+- SSH_ERR_FILE_NOT_FOUND
+
+The remote file does not exist (receive operation).
+
+- SSH_ERR_FILE_PERM
+
+Access to the remote file was denied.
+
+- SSH_ERR_FILE_IO
+
+The remote SCP operation failed.
+
+#### 4.6.2. SSH_SCP_READ: Read data from an open SCP file
+
+- Input:
+  - A = 17
+  - B = Connection number
+  - DE = Address of the destination buffer
+  - HL = Maximum number of bytes to read
+
+- Output:
+  - A = Error code
+  - BC = Number of bytes read
+
+This routine reads sequentially from the current file opened for receive. It is valid
+only while a receive SCP file is open on the connection.
+
+The implementation uses the lower of the value in HL and the maximum data size returned
+by SSH_GET_CAPAB in DE. A call may return fewer bytes than requested. Once all bytes of
+the file have been read, the routine returns ERR_OK with BC = 0. As noted in section 4,
+the destination buffer must not be in page 1.
+
+**ERROR CODES**
+
+- ERR_OK
+
+Data has been read and copied to the destination buffer. BC = 0 means the end of the file
+has been reached.
+
+- ERR_NOT_IMP
+
+The SCP subsystem capability is not available.
+
+- ERR_NO_CONN
+
+There is no SSH connection open with the specified number.
+
+- ERR_CONN_STATE
+
+The connection is not in the Connected state (state 3), no SCP file is open, or the open
+file is a send file.
+
+- ERR_NO_DATA
+
+No data was available before the implementation timeout and the end of the file has not
+been reached. The client may retry the call.
+
+- SSH_ERR_FILE_IO
+
+The remote file transfer or SCP protocol failed.
+
+#### 4.6.3. SSH_SCP_WRITE: Write data to an open SCP file
+
+- Input:
+  - A = 18
+  - B = Connection number
+  - DE = Address of the source data
+  - HL = Number of bytes to write
+
+- Output:
+  - A = Error code
+  - BC = Number of bytes written
+
+This routine writes sequentially to the current file opened for send. It is valid only
+while a send SCP file is open on the connection.
+
+The implementation uses the lower of the value in HL and the maximum data size returned
+by SSH_GET_CAPAB in DE. A call may accept fewer bytes than provided; BC reports how many
+bytes were accepted. The client advances the source buffer by BC and retries the rest.
+The total number of bytes written must not exceed the file size declared in SSH_SCP_OPEN;
+a write that would exceed that size returns ERR_INV_OPER and writes no data. If HL is
+zero, the routine returns ERR_OK with BC = 0.
+
+**ERROR CODES**
+
+- ERR_OK
+
+One or more bytes have been written, or HL was zero.
+
+- ERR_NOT_IMP
+
+The SCP subsystem capability is not available.
+
+- ERR_NO_CONN
+
+There is no SSH connection open with the specified number.
+
+- ERR_CONN_STATE
+
+The connection is not in the Connected state (state 3), no SCP file is open, or the open
+file is a receive file.
+
+- ERR_NO_DATA
+
+No bytes were accepted before the implementation timeout. BC = 0 and the client may
+retry.
+
+- ERR_BUFFER
+
+The implementation cannot queue data at this time. BC = 0 and the client may retry.
+
+- ERR_INV_OPER
+
+The write would exceed the declared file size.
+
+- SSH_ERR_FILE_IO
+
+The remote file transfer or SCP protocol failed.
+
+#### 4.6.4. SSH_SCP_CLOSE: Close the current SCP file
+
+- Input:
+  - A = 19
+  - B = Connection number
+
+- Output:
+  - A = Error code
+
+This routine finishes the current SCP file transfer and releases its state. It is valid
+only while an SCP file is open on the connection.
+
+For a send operation, the client must have written exactly the declared number of bytes.
+If fewer bytes were sent, the transfer is aborted and SSH_ERR_FILE_IO is returned. For a
+receive operation, the transfer is complete once all declared bytes have been read;
+closing the file before that aborts the transfer and returns SSH_ERR_FILE_IO.
+
+After this routine returns, whether it succeeded or failed, no SCP file is open on the
+connection. If the SSH connection is still in the Connected state (state 3), it stays
+open for another SSH_SCP_OPEN call or SSH_CLOSE. The implementation manages any
+underlying SCP channel; SSH_SCP_CLOSE does not close the SSH connection itself.
+
+**ERROR CODES**
+
+- ERR_OK
+
+The file transfer completed and the file has been closed.
+
+- ERR_NOT_IMP
+
+The SCP subsystem capability is not available.
+
+- ERR_NO_CONN
+
+There is no SSH connection open with the specified number.
+
+- ERR_CONN_STATE
+
+No SCP file is open on the connection.
+
+- SSH_ERR_FILE_IO
+
+The transfer was incomplete, or the remote SCP operation failed.
 
 ### 4.7. Usage examples
 
 #### 4.7.1. Keyboard-interactive authentication example
 
-The following diagram illustrates the flow of a keyboard-interactive authentication
-session:
+The sequence diagram below shows a keyboard-interactive authentication session:
 
-```
-  Application                    SSH Implementation              Remote Server
-      |                                 |                             |
-      |-- SSH_OPEN(bit2=1,user) ------->|                             |
-      |<-- ERR_OK, conn=B --------------|                             |
-      |                                 |--- TCP connect ------------>|
-      |                                 |<-- TCP established ---------|
-      |                                 |--- SSH handshake ---------->|
-      |                                 |<-- handshake done ----------|
-      |                                 |--- "none" auth probe ------>|
-      |                                 |<-- keyboard-interactive ----|
-      |                                 |      challenge              |
-      |                                 |                             |
-      |-- SSH_STATE(conn) ------------->|                             |
-      |<-- B=5 (AuthChallenge), HL=n ---|                             |
-      |                                 |                             |
-      |-- SSH_AUTH_GET_CHALLENGE(conn)->|                             |
-      |<-- prompts, echo_flags, data ---|                             |
-      |                                 |                             |
-      |   [Display: Name,               |                             |
-      |    Instruction,                 |                             |
-      |    For each prompt:             |                             |
-      |      print prompt string        |                             |
-      |      read user input            |                             |
-      |    Build response block]        |                             |
-      |                                 |                             |
-      |-- SSH_AUTH_RESPOND(conn,resp)-->|                             |
-      |                                 |---- responses ------------->|
-      |                                 |<--- auth result ------------|
-      |                                 |                             |
-      |-- SSH_STATE(conn) ------------->|                             |
-      |<--- state                       |                             |
-      |                                 |                             |
-      |   [if state == AuthChallenge:   |                             |
-      |      goto GET_CHALLENGE         |                             |
-      |    if state == Connected:       |                             |
-      |      use SSH_SEND/SSH_RCV       |                             |
-      |    if state == Error:           |                             |
-      |      abort]                     |                             |
+```mermaid
+sequenceDiagram
+    participant App as Application
+    participant Impl as SSH Implementation
+    participant Server as Remote Server
+
+    App->>Impl: SSH_OPEN(bit2=1, user)
+    Impl-->>App: ERR_OK, conn=B
+    Impl->>Server: TCP connect
+    Server-->>Impl: TCP established
+    Impl->>Server: SSH handshake
+    Server-->>Impl: handshake done
+    Impl->>Server: "none" auth probe
+    Server-->>Impl: keyboard-interactive challenge
+    App->>Impl: SSH_STATE(conn)
+    Impl-->>App: B=5 (AuthChallenge), HL=n
+    App->>Impl: SSH_AUTH_GET_CHALLENGE(conn)
+    Impl-->>App: prompts, echo_flags, data
+    Note over App: Display: Name, Instruction<br/>For each prompt: print prompt string, read user input<br/>Build response block
+    App->>Impl: SSH_AUTH_RESPOND(conn, resp)
+    Impl->>Server: responses
+    Server-->>Impl: auth result
+    App->>Impl: SSH_STATE(conn)
+    Impl-->>App: state
+    Note over App: If state == AuthChallenge: goto GET_CHALLENGE<br/>If state == Connected: use SSH_SEND/SSH_RCV<br/>If state == Error: abort
 ```
 
-Below is a C code example illustrating the same flow. The routines are presented as
-function calls for clarity; actual UNAPI implementations use register-based calls.
+The C code below shows the same flow. Routines are written as function calls for
+clarity; real UNAPI calls use registers.
 
 ```c
 /*
@@ -1274,12 +1499,139 @@ uint8_t ssh_login_keyboard_interactive(uint8_t conn)
 }
 ```
 
+#### 4.7.2. SCP receive, single file
+
+This chart uses the regular SSH routines for the session and the SCP file routines to
+receive one remote file. The remote path is a zero-terminated string; for example
+`/home/ducasp/file.txt` on a Unix-like host or `C:/temp/file.txt` on a Windows host.
+
+```mermaid
+flowchart TD
+    A([Start]) --> B["SSH_OPEN<br/>subsystem = 2 (SCP)<br/>connect and authenticate"]
+    B --> BQ{"ERR_OK?"}
+    BQ -->|no| BX([Handle SSH error])
+    BQ -->|yes| C["SSH_SCP_OPEN<br/>C bit 0 = 1 (receive)<br/>parameter block path = remote file"]
+    C --> CQ{"ERR_OK?"}
+    CQ -->|no| Z["SSH_CLOSE"]
+    CQ -->|yes| D["Open local MSX file for writing"]
+    D --> E["SSH_SCP_READ<br/>DE = buffer, HL = max chunk"]
+    E --> EQ{"ERR_NO_DATA?"}
+    EQ -->|yes| E
+    EQ -->|no| EQ2{"ERR_OK and BC > 0?"}
+    EQ2 -->|yes| F["Write BC bytes to local MSX file"]
+    F --> E
+    EQ2 -->|no| EQ3{"ERR_OK and BC = 0 (EOF)?"}
+    EQ3 -->|yes| G["Close local MSX file"]
+    EQ3 -->|no| ERR["Close local MSX file<br/>SSH_SCP_CLOSE (cleanup)<br/>SSH_CLOSE"]
+    G --> H["SSH_SCP_CLOSE<br/>finish current file"]
+    H --> Z
+    Z --> End([End])
+```
+
+#### 4.7.3. SCP receive, multiple files
+
+Each file gets its own `SSH_SCP_OPEN` and `SSH_SCP_CLOSE` pair. The SSH session stays
+open between files and may sit idle while the next remote path is selected.
+
+```mermaid
+flowchart TD
+    A([Start]) --> B["SSH_OPEN<br/>subsystem = 2 (SCP)<br/>connect and authenticate"]
+    B --> BQ{"ERR_OK?"}
+    BQ -->|no| BX([Handle SSH error])
+    BQ -->|yes| N["Select next remote file path<br/>(from the client's file list)"]
+    N --> M{"More files?"}
+    M -->|no| Z["SSH_CLOSE"]
+    M -->|yes| C["SSH_SCP_OPEN<br/>C bit 0 = 1 (receive)<br/>path = current remote file"]
+    C --> CQ{"ERR_OK?"}
+    CQ -->|no| N
+    CQ -->|yes| D["Open local MSX file for writing"]
+    D --> E["SSH_SCP_READ<br/>DE = buffer, HL = max chunk"]
+    E --> EQ{"ERR_NO_DATA?"}
+    EQ -->|yes| E
+    EQ -->|no| EQ2{"ERR_OK and BC > 0?"}
+    EQ2 -->|yes| F["Write BC bytes to local MSX file"]
+    F --> E
+    EQ2 -->|no| EQ3{"ERR_OK and BC = 0 (EOF)?"}
+    EQ3 -->|yes| G["Close local MSX file<br/>SSH_SCP_CLOSE (finish current file)"]
+    G --> N
+    EQ3 -->|no| X["Close local MSX file<br/>SSH_SCP_CLOSE (abort current file)"]
+    X --> N
+    Z --> End([End])
+```
+
+#### 4.7.4. SCP send, single file
+
+To send a file, get its size from the local MSX file before `SSH_SCP_OPEN` so the
+parameter block declares the exact number of bytes that will be written. The remote path
+names the complete destination file.
+
+```mermaid
+flowchart TD
+    A([Start]) --> B["SSH_OPEN<br/>subsystem = 2 (SCP)<br/>connect and authenticate"]
+    B --> BQ{"ERR_OK?"}
+    BQ -->|no| BX([Handle SSH error])
+    BQ -->|yes| F["Open local MSX file for reading<br/>read its file size"]
+    F --> FQ{"Open OK?"}
+    FQ -->|no| Z["SSH_CLOSE"]
+    FQ -->|yes| G["Fill parameter block:<br/>file size, mode, remote destination path"]
+    G --> C["SSH_SCP_OPEN<br/>C bit 0 = 0 (send)"]
+    C --> CQ{"ERR_OK?"}
+    CQ -->|no| X["Close local MSX file"]
+    X --> Z
+    CQ -->|yes| H["Read next chunk from local MSX file"]
+    H --> HQ{"End of local file?"}
+    HQ -->|yes| I["Close local MSX file"]
+    I --> J["SSH_SCP_CLOSE<br/>verify declared bytes were sent"]
+    J --> Z
+    HQ -->|no| K["SSH_SCP_WRITE<br/>DE = buffer, HL = chunk length"]
+    K --> KQ{"ERR_NO_DATA or ERR_BUFFER?"}
+    KQ -->|yes| K
+    KQ -->|no| KQ2{"ERR_OK and BC > 0?"}
+    KQ2 -->|no| ERR["Close local MSX file<br/>SSH_SCP_CLOSE (abort)<br/>SSH_CLOSE"]
+    KQ2 -->|yes| L["Advance buffer by BC<br/>keep remaining bytes for next write"]
+    L --> KQ3{"All bytes of chunk written?"}
+    KQ3 -->|no| K
+    KQ3 -->|yes| H
+    Z --> End([End])
+```
+
+#### 4.7.5. SCP send, multiple files
+
+The SSH session stays open between files. Repeat the open, write, and close steps for
+each local file, then close the SSH session.
+
+```mermaid
+flowchart TD
+    A([Start]) --> B["SSH_OPEN<br/>subsystem = 2 (SCP)<br/>connect and authenticate"]
+    B --> BQ{"ERR_OK?"}
+    BQ -->|no| BX([Handle SSH error])
+    BQ -->|yes| N["Select next local MSX file to send"]
+    N --> M{"More local files?"}
+    M -->|no| Z["SSH_CLOSE"]
+    M -->|yes| F["Open local MSX file<br/>read its file size"]
+    F --> FQ{"Open OK?"}
+    FQ -->|no| N
+    FQ -->|yes| G["Fill parameter block:<br/>file size, mode, remote destination path"]
+    G --> C["SSH_SCP_OPEN<br/>C bit 0 = 0 (send)"]
+    C --> CQ{"ERR_OK?"}
+    CQ -->|no| X["Close local MSX file"]
+    X --> N
+    CQ -->|yes| H["SSH_SCP_WRITE chunk loop<br/>until all declared bytes are sent"]
+    H --> HQ{"Transfer OK?"}
+    HQ -->|no| X2["Close local MSX file<br/>SSH_SCP_CLOSE (abort current file)"]
+    X2 --> N
+    HQ -->|yes| I["Close local MSX file<br/>SSH_SCP_CLOSE (finish current file)"]
+    I --> N
+    Z --> End([End])
+```
+
 ---
 
 ## 5. Change log
 
-This section lists the changes introduced in all the existing versions of the specification.
+This section lists the changes introduced in each version of the specification.
 
 ### Version 1.0
 
 - First version
+- Added SCP file transfer routines and usage flowcharts.

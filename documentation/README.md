@@ -92,6 +92,10 @@ Copyright (c) 2019 - 2026 Oduvaldo Pavan Junior ( ducasp@ gmail.com ) All rights
         13. [SSH_KEY_EXPORT](#cusshkeyexport)
         14. [SSH_KEY_IMPORT](#cusshkeyimport)
         15. [SSH_KEY_INFO](#cusshkeyinfo)
+        16. [SSH_SCP_OPEN](#cusshscpopen)
+        17. [SSH_SCP_READ](#cusshscpread)
+        18. [SSH_SCP_WRITE](#cusshscpwrite)
+        19. [SSH_SCP_CLOSE](#cusshscpclose)
      4. [Vendor Commands](#uvendorcommands)
         1. [UDP_STATEX](#cuudpstatex)
         2. [TELEMETRY](#cutelemetry)
@@ -1661,10 +1665,12 @@ Information to be retrieved:
 | 4 - 5    | Capabilities Flags                | 16 bits value (LSB MSB).                                                        |
 | 6        | Max. Connections                  | 1 byte value                                                                    |
 | 7        | Free Connections                  | 1 byte value                                                                    |
-| 8 - 9    | Max data per SSH data transfer function (SSH_SEND, SSH_RCV, SSH_KEY_EXPORT, SSH_KEY_IMPORT) | 16 bits value (LSB MSB) |
+| 8 - 9    | Max data per SSH data transfer function (SSH_SEND, SSH_RCV, SSH_SCP_READ, SSH_SCP_WRITE, SSH_KEY_EXPORT, SSH_KEY_IMPORT) | 16 bits value (LSB MSB) |
 
 Capability flags:
 - Bit 0: PTY subsystem
+- Bit 1: SFTP subsystem (not implemented)
+- Bit 2: SCP subsystem
 - Bit 3: RAW subsystem
 - Bit 8: Built-in TCP/IP
 - Bit 9: Connection pool shared with built-in TCP/IP
@@ -1696,9 +1702,11 @@ Subsystem values:
 |:-----:| ----------- |
 | 0     | PTY |
 | 1     | SFTP (not implemented) |
-| 2     | SCP (not implemented) |
+| 2     | SCP |
 | 4     | RAW |
 | 3, 5-255 | Reserved |
+
+For subsystem 2 (SCP), `SSH_OPEN` only establishes the TCP connection, performs the SSH handshake and authenticates. File transfer operations use `SSH_SCP_OPEN`, `SSH_SCP_READ`, `SSH_SCP_WRITE` and `SSH_SCP_CLOSE`. The connection stays open between files while in the Connected state; use `SSH_CLOSE` to end it. `SSH_SEND` and `SSH_RCV` return error 12 on SCP connections.
 
 Flags byte:
 - Bit 0: Authentication method (0 = password, 1 = public key)
@@ -1792,7 +1800,7 @@ This command will retrieve the state of an existing SSH connection.
 | 4        | Connection state                | 1 byte value (0=Closed, 1=Connecting, 2=Authenticating, 3=Connected, 4=Error, 5=AuthChallenge, 6=HostUnknown)               |
 | 5 - 6    | Total available incoming bytes  | 16 bits value (LSB MSB)                                                                                                    |
 
-State 5 (AuthChallenge) is defined by the specification but is not produced by this implementation.
+State 5 (AuthChallenge) is defined by the specification but is not produced by this implementation. For SCP connections the available-bytes field is always 0.
 
 #### <a name="cusshsend"></a> SSH_SEND
 
@@ -1820,7 +1828,7 @@ This command will send data (stdin) over an existing SSH connection.
 | Position | Function      | Value                                                                                                                                                                    |
 |:--------:| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 0        | CMD_BYTE      | 85                                                                                                                                                                       |
-| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not Connected)<br/>13 - Insufficient buffer space |
+| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not Connected, or SCP connection)<br/>13 - Insufficient buffer space |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response: always 0x0000                                                                                               |
 
 #### <a name="cusshrcv"></a> SSH_RCV
@@ -1849,7 +1857,7 @@ This command will retrieve data (stdout/stderr) received from an existing SSH co
 | Position | Function      | Value                                                                                                                                                                          |
 |:--------:| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 0        | CMD_BYTE      | 86                                                                                                                                                                             |
-| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>3 - No data available<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state |
+| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>3 - No data available<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not Connected, or SCP connection) |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response                                                                                                                    |
 |          |               | This part of response only exists if error code and response size are 0                                                                                                        |
 | 4 - X    | Received Data | Data retrieved                                                                                                                                                                 |
@@ -2110,6 +2118,150 @@ This command returns information about the currently stored key pair, and option
 | 2 - 3    | Response Size | variable                                                                                                             |
 | 4        | B flags       | bit 0: 1 = key pair is currently stored                                                                              |
 | 5 - X    | Fingerprint   | Unpadded Base64 SHA-256 public key fingerprint, null-terminated string                                                |
+
+#### <a name="cusshscpopen"></a> SSH_SCP_OPEN
+
+Opens one remote file for legacy SCP transfer (`scp -t <path>` for send, `scp -f <path>` for receive) over an SSH connection opened with subsystem 2 (SCP). Only one file can be open per connection at a time. The path is passed unchanged to the remote host's SCP command and must be a zero-terminated string; its syntax is host-specific (for example `/home/user/file` on Unix-like systems or `C:/Temp/file` on Windows). Wildcard expansion, recursive transfers, directory listing, attribute queries, seek and resume are not supported.
+
+The implementation quotes the path for the remote shell automatically: simple paths are passed unquoted, paths with spaces or harmless punctuation are wrapped in double quotes, and paths containing other shell metacharacters or control characters fall back to POSIX single-quote escaping. This covers normal Linux, macOS, Windows `cmd.exe` and PowerShell paths without configuration; `cmd.exe` still treats single quotes literally for paths that require the POSIX quoting fallback. On send, the basename sent in the SCP C record is taken after the last `/` or `\`, so both Unix-style and Windows backslash paths work.
+
+*Input Parameters:*
+
+| Position | Function            | Value                                                                 |
+|:--------:| ------------------- | --------------------------------------------------------------------- |
+| 0        | Connection Number   | 1 byte value                                                          |
+| 1        | Transfer Flags      | bit 0: 0 = send local file to remote host, 1 = receive remote file<br/>bits 1-7: reserved, must be zero |
+| 2 - 9    | File Size           | 64-bit unsigned value, least significant byte first. Send: exact number of bytes the client will write. Receive: ignored (use 0). |
+| 10 - 11  | Unix Permission Mode| 16-bit value, least significant byte first. Send: requested remote file mode; 0 selects the implementation default (0644). Receive: ignored (use 0). |
+| 12 - X   | Remote Path         | Zero-terminated string. Text before the NUL is passed to the remote SCP command. |
+
+*Command Structure:*
+
+| Position | Function          | Value                                                               |
+|:--------:| ----------------- | ------------------------------------------------------------------- |
+| 0        | CMD_BYTE          | 90                                                                  |
+| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB) indicating the size of the input parameters |
+| 3 - X    | INPUT_PARAMS      | Input parameters                                                    |
+
+*Response Structure (error = 0):*
+
+| Position | Function        | Value                                                                                  |
+|:--------:| --------------- | -------------------------------------------------------------------------------------- |
+| 0        | CMD_BYTE        | 90                                                                                     |
+| 1        | Error Code      | 0 - Ok                                                                                 |
+| 2 - 3    | Response Size   | 16 bits value (MSB LSB): always 0x000A (10 bytes)                                      |
+| 4 - 11   | File Size       | 64-bit unsigned value, least significant byte first. Receive: size reported by remote host. Send: echoes the declared size. |
+| 12 - 13  | Unix Permission Mode | 16-bit value, least significant byte first. Receive: mode reported by remote host. Send: mode used for the transfer. |
+
+*Response Structure (error != 0):*
+
+| Position | Function      | Value                                                                                 |
+|:--------:| ------------- | ------------------------------------------------------------------------------------- |
+| 0        | CMD_BYTE      | 90                                                                                    |
+| 1        | Error Code    | 1 - SCP subsystem not implemented<br/>4 - Invalid parameters: reserved flags, empty path, missing parameter block<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Connection is not in the Connected state, not an SCP connection, or an SCP file is already open<br/>127 - Not enough memory to open the file transfer<br/>136 - Remote file not found (receive)<br/>137 - Remote access denied<br/>138 - Remote SCP operation failed |
+| 2 - 3    | Response Size | 16 bits value (MSB LSB): always 0x0000                                               |
+
+For a send operation the remote file is not written until the connection is closed with `SSH_SCP_CLOSE`; the client must write exactly the declared file size with `SSH_SCP_WRITE`. For a receive operation the file size and mode reported by the remote host are returned in this response.
+
+#### <a name="cusshscpread"></a> SSH_SCP_READ
+
+Reads the next chunk of the receive file opened with `SSH_SCP_OPEN`. Invalid unless a receive file is open on the connection. The implementation uses the lower of the requested maximum size and 2048 bytes (the maximum data per call returned by `SSH_GET_CAPAB`). A call may return fewer bytes than requested.
+
+*Input Parameters:*
+
+| Position | Function                      | Value                   |
+|:--------:| ----------------------------- | ----------------------- |
+| 0        | Connection Number             | 1 byte value            |
+| 1 - 2    | Maximum data size to retrieve | 16 bits value (LSB MSB) |
+
+*Command Structure:*
+
+| Position | Function          | Value                                                               |
+|:--------:| ----------------- | ------------------------------------------------------------------- |
+| 0        | CMD_BYTE          | 91                                                                  |
+| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB) indicating the size of the input parameters |
+| 3 - X    | INPUT_PARAMS      | Input parameters                                                    |
+
+*Response Structure (error = 0):*
+
+| Position | Function      | Value                                                                                          |
+|:--------:| ------------- | ---------------------------------------------------------------------------------------------- |
+| 0        | CMD_BYTE      | 91                                                                                             |
+| 1        | Error Code    | 0 - Ok                                                                                         |
+| 2 - 3    | Response Size | Number of bytes read (BC), 16 bits value (MSB LSB). Size 0 means end of file has been reached. |
+| 4 - X    | Received Data | Data retrieved (present when response size > 0)                                                |
+
+*Response Structure (error != 0):*
+
+| Position | Function      | Value                                                                                 |
+|:--------:| ------------- | ------------------------------------------------------------------------------------- |
+| 0        | CMD_BYTE      | 91                                                                                    |
+| 1        | Error Code    | 1 - SCP subsystem not implemented<br/>3 - No data available yet (client may retry)<br/>4 - Invalid parameters: missing input<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Connection is not in the Connected state, no SCP file is open, or the open file is a send file<br/>138 - Remote file transfer or SCP protocol failed |
+| 2 - 3    | Response Size | 16 bits value (MSB LSB): always 0x0000                                               |
+
+#### <a name="cusshscpwrite"></a> SSH_SCP_WRITE
+
+Writes data sequentially to the send file opened with `SSH_SCP_OPEN`. Invalid unless a send file is open on the connection. The implementation uses the lower of the supplied data length and 2048 bytes (the maximum data per call returned by `SSH_GET_CAPAB`). The call may accept fewer bytes than supplied; the response reports how many bytes were written (BC), and the client advances the source buffer by BC and retries the remainder. The total written must not exceed the file size declared in `SSH_SCP_OPEN`; a write that would exceed it returns error 15 and writes no data. A write with zero data length returns error 0 and BC = 0.
+
+*Input Parameters:*
+
+| Position | Function          | Value                                  |
+|:--------:| ----------------- | -------------------------------------- |
+| 0        | Connection Number | 1 byte value                           |
+| 1 - X    | Data to be written | (X) bytes of data; length is the number of bytes to write |
+
+*Command Structure:*
+
+| Position | Function          | Value                                                               |
+|:--------:| ----------------- | ------------------------------------------------------------------- |
+| 0        | CMD_BYTE          | 92                                                                  |
+| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB) indicating the size of the input parameters |
+| 3 - X    | INPUT_PARAMS      | Input parameters                                                    |
+
+*Response Structure (error = 0):*
+
+| Position | Function      | Value                                                                  |
+|:--------:| ------------- | ---------------------------------------------------------------------- |
+| 0        | CMD_BYTE      | 92                                                                     |
+| 1        | Error Code    | 0 - Ok                                                                 |
+| 2 - 3    | Response Size | 16 bits value (MSB LSB): always 0x0002 (2 bytes)                       |
+| 4 - 5    | Bytes Written | BC, 16 bits value (LSB MSB)                                            |
+
+*Response Structure (error != 0):*
+
+| Position | Function      | Value                                                                                 |
+|:--------:| ------------- | ------------------------------------------------------------------------------------- |
+| 0        | CMD_BYTE      | 92                                                                                    |
+| 1        | Error Code    | 1 - SCP subsystem not implemented<br/>3 - No data accepted yet (client may retry)<br/>4 - Invalid parameters: missing input<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Connection is not in the Connected state, no SCP file is open, or the open file is a receive file<br/>13 - Buffer cannot accept data now (client may retry)<br/>15 - Write would exceed the declared file size<br/>138 - Remote file transfer or SCP protocol failed |
+| 2 - 3    | Response Size | 16 bits value (MSB LSB): always 0x0000                                               |
+
+#### <a name="cusshscpclose"></a> SSH_SCP_CLOSE
+
+Finishes the current SCP file transfer and releases the file state. Invalid unless a file is open on the connection. For a send operation the client must have written exactly the declared number of bytes; if fewer were written the transfer is aborted and error 138 is returned. For a receive operation, closing before all declared bytes have been read aborts the transfer and returns error 138.
+
+Whether this command succeeds or fails, no SCP file remains open on the connection. The SSH connection stays open in the Connected state and can be used for another `SSH_SCP_OPEN` or closed with `SSH_CLOSE`.
+
+*Input Parameters:*
+
+| Position | Function          | Value        |
+|:--------:| ----------------- | ------------ |
+| 0        | Connection Number | 1 byte value |
+
+*Command Structure:*
+
+| Position | Function          | Value                                                               |
+|:--------:| ----------------- | ------------------------------------------------------------------- |
+| 0        | CMD_BYTE          | 93                                                                  |
+| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB) indicating the size of the input parameters |
+| 3        | INPUT_PARAMS      | Connection number                                                   |
+
+*Response Structure:*
+
+| Position | Function      | Value                                                                                 |
+|:--------:| ------------- | ------------------------------------------------------------------------------------- |
+| 0        | CMD_BYTE      | 93                                                                                    |
+| 1        | Error Code    | 0 - Ok: transfer completed and file closed<br/>1 - SCP subsystem not implemented<br/>4 - Invalid parameters: missing input<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - No SCP file is open on the connection<br/>138 - Transfer was incomplete or the remote SCP operation failed |
+| 2 - 3    | Response Size | 16 bits value (MSB LSB): always 0x0000                                               |
 
 ### <a name="uvendorcommands"></a> Vendor Commands
 

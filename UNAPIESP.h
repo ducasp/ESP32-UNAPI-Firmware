@@ -187,7 +187,11 @@ enum SshUnapiFunctions {
   SSH_KEY_GEN = 140,
   SSH_KEY_EXPORT = 141,
   SSH_KEY_IMPORT = 142,
-  SSH_KEY_INFO = 143
+  SSH_KEY_INFO = 143,
+  SSH_SCP_OPEN = 144,
+  SSH_SCP_READ_DATA = 145,
+  SSH_SCP_WRITE_DATA = 146,
+  SSH_SCP_CLOSE = 147
 };
 
 enum TcpipUnapiGetCapabParam1
@@ -236,7 +240,10 @@ enum SSHErrorCodes {
   SSH_ERR_UNKNOWN_HOST,
   SSH_ERR_NO_KEY,       // = 133
   SSH_ERR_KEY_INV_DATA,  // = 134
-  SSH_ERR_BUSY           // = 135
+  SSH_ERR_BUSY,          // = 135
+  SSH_ERR_FILE_NOT_FOUND,// = 136
+  SSH_ERR_FILE_PERM,     // = 137
+  SSH_ERR_FILE_IO        // = 138
 };
 
 enum SshConnectionStates {

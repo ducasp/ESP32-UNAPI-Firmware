@@ -477,6 +477,35 @@ static bool heapHasHeadroom(size_t minFree, size_t minLargestBlock) {
   return info.total_free_bytes >= minFree && info.largest_free_block >= minLargestBlock;
 }
 
+#define SSH_SCP_LINE_MAX       512
+#define SSH_SCP_ERR_MAX        96
+#define SSH_SCP_MAX_CHUNK      2048
+#define SSH_SCP_OPEN_TIMEOUT   10000UL
+#define SSH_SCP_CLOSE_TIMEOUT  10000UL
+
+enum SshScpFileStates {
+  SSH_SCP_STATE_NONE = 0,
+  SSH_SCP_STATE_SEND,
+  SSH_SCP_STATE_RECV_NEED_ACK,
+  SSH_SCP_STATE_RECV_DATA,
+  SSH_SCP_STATE_RECV_EOF_WAIT,
+  SSH_SCP_STATE_RECV_DONE,
+  SSH_SCP_STATE_ERROR
+};
+
+struct SshScpFileState {
+  uint8_t active;
+  uint8_t state;
+  uint8_t receive;
+  uint64_t fileSize;
+  uint64_t transferred;
+  uint16_t fileMode;
+  uint8_t errLen;
+  char errText[SSH_SCP_ERR_MAX];
+};
+static SshScpFileState sshScpFiles[4];
+static void sshScpReleaseSlot(byte slot);
+
 void setUartSpeed(){
   Serial.flush();
   switch (stDeviceConfiguration.ucBaudRate) {
@@ -1243,6 +1272,7 @@ void WarmBoot() {
   byte bti;
   for (bti=0;bti<4;++bti)
   {
+    sshScpReleaseSlot(bti);
     if (btConnections[bti] == CONN_SSH) {
       if (sshChannels[bti] != NULL) {
         ssh_channel_close(sshChannels[bti]);
@@ -1376,6 +1406,17 @@ static void sshImportCleanup() {
 
 static byte sshFinishSession(byte slot, ssh_session session, ssh_channel channel) {
     bool channelWasOpen = (channel != NULL);
+    if (sshSubsystems[slot] == SSH_SUB_SCP) {
+        if (channel != NULL) {
+            ssh_channel_close(channel);
+            ssh_channel_free(channel);
+        }
+        sshSessions[slot] = session;
+        sshChannels[slot] = NULL;
+        btConnections[slot] = CONN_SSH;
+        sshPendingValid[slot] = false;
+        return UNAPI_ERR_OK;
+    }
     if (!channelWasOpen) {
         channel = ssh_channel_new(session);
         if (!channel) return SSH_ERR_NO_RSS;
@@ -1576,7 +1617,7 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
 
   // Subsystem: 
   byte subsystem = params[6];
-  if ((subsystem != SSH_SUB_PTY) && (subsystem != SSH_SUB_RAW))
+  if ((subsystem != SSH_SUB_PTY) && (subsystem != SSH_SUB_RAW) && (subsystem != SSH_SUB_SCP))
     return UNAPI_ERR_NOT_IMP;
   // Flags:
   // bit 0: auth method (0=password, 1=public key)
@@ -1772,10 +1813,13 @@ static byte sshAddKnownHost(byte connNum) {
     }
   }
 
-  // Open channel and set up subsystem
-  channel = ssh_channel_new(session);
-  if (channel == NULL) goto fail_cleanup;
-  if (ssh_channel_open_session(channel) != SSH_OK) { ssh_channel_free(channel); goto fail_cleanup; }
+  // SCP opens its own channel per file in SSH_SCP_OPEN; other subsystems
+  // need their channel set up now.
+  if (subsystem != SSH_SUB_SCP) {
+    channel = ssh_channel_new(session);
+    if (channel == NULL) goto fail_cleanup;
+    if (ssh_channel_open_session(channel) != SSH_OK) { ssh_channel_free(channel); goto fail_cleanup; }
+  }
 
   result = sshFinishSession(slot, session, channel);
   if (result == UNAPI_ERR_OK) {
@@ -1799,6 +1843,7 @@ static byte sshClose(byte connNum) {
   byte slot = connNum - 1;
   if (btConnections[slot] != CONN_SSH) return UNAPI_ERR_NO_CONN;
 
+  sshScpReleaseSlot(slot);
   if (sshChannels[slot] != NULL) {
     ssh_channel_close(sshChannels[slot]);
     ssh_channel_free(sshChannels[slot]);
@@ -1830,6 +1875,12 @@ static byte sshState(byte connNum, uint8_t *state, uint16_t *avail) {
     return UNAPI_ERR_OK;
   }
 
+  if (sshSubsystems[slot] == SSH_SUB_SCP) {
+    *state = ssh_is_connected(sshSessions[slot]) ? SSH_CONNECTED : SSH_CLOSED;
+    *avail = 0;
+    return UNAPI_ERR_OK;
+  }
+
   ssh_channel ch = sshChannels[slot];
   if (ch != NULL && ssh_channel_is_open(ch) && !ssh_channel_is_eof(ch)) {
     *state = SSH_CONNECTED;
@@ -1848,6 +1899,7 @@ static byte sshSend(byte connNum, byte *data, unsigned int len) {
   if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
   byte slot = connNum - 1;
   if (btConnections[slot] != CONN_SSH) return UNAPI_ERR_NO_CONN;
+  if (sshSubsystems[slot] == SSH_SUB_SCP) return UNAPI_ERR_CONN_STATE;
   if (sshChannels[slot] == NULL || !ssh_channel_is_open(sshChannels[slot]))
     return UNAPI_ERR_CONN_STATE;
 
@@ -1861,6 +1913,7 @@ static byte sshReceive(byte connNum, byte *buf, uint16_t maxSize, uint16_t *outL
   if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
   byte slot = connNum - 1;
   if (btConnections[slot] != CONN_SSH) return UNAPI_ERR_NO_CONN;
+  if (sshSubsystems[slot] == SSH_SUB_SCP) return UNAPI_ERR_CONN_STATE;
   if (sshChannels[slot] == NULL || !ssh_channel_is_open(sshChannels[slot]))
     return UNAPI_ERR_CONN_STATE;
 
@@ -1869,6 +1922,619 @@ static byte sshReceive(byte connNum, byte *buf, uint16_t maxSize, uint16_t *outL
   if (n == 0) return UNAPI_ERR_NO_DATA;
   *outLen = (uint16_t)n;
   return UNAPI_ERR_OK;
+}
+
+// ======================== SSH SCP protocol ========================
+
+static void sshScpErrReset(byte slot) {
+  sshScpFiles[slot].errLen = 0;
+  sshScpFiles[slot].errText[0] = '\0';
+}
+
+static void sshScpErrAppend(byte slot, const char *data, size_t len) {
+  SshScpFileState *st = &sshScpFiles[slot];
+  if (len > (size_t)(SSH_SCP_ERR_MAX - 1 - st->errLen))
+    len = (size_t)(SSH_SCP_ERR_MAX - 1 - st->errLen);
+  if (len) {
+    memcpy(st->errText + st->errLen, data, len);
+    st->errLen += (uint8_t)len;
+    st->errText[st->errLen] = '\0';
+  }
+}
+
+static bool sshScpContainsCI(const char *hay, const char *needle) {
+  if (!hay || !needle) return false;
+  size_t nl = strlen(needle);
+  if (!nl) return true;
+  for (; *hay; ++hay) {
+    size_t i = 0;
+    while (i < nl && hay[i]) {
+      char a = hay[i], b = needle[i];
+      if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+      if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+      if (a != b) break;
+      ++i;
+    }
+    if (i == nl) return true;
+  }
+  return false;
+}
+
+static byte sshScpMapError(byte slot) {
+  const char *e = sshScpFiles[slot].errText;
+  if (sshScpContainsCI(e, "no such file") ||
+      sshScpContainsCI(e, "does not exist"))
+    return sshScpFiles[slot].receive ? SSH_ERR_FILE_NOT_FOUND : SSH_ERR_FILE_IO;
+  if (sshScpContainsCI(e, "permission denied") ||
+      sshScpContainsCI(e, "access denied") ||
+      sshScpContainsCI(e, "operation not permitted") ||
+      sshScpContainsCI(e, "read-only file system"))
+    return SSH_ERR_FILE_PERM;
+  return SSH_ERR_FILE_IO;
+}
+
+static void sshScpDrainStderr(byte slot, ssh_channel ch) {
+  if (!ch) return;
+  char tmp[32];
+  for (;;) {
+    int n = ssh_channel_read_nonblocking(ch, tmp, sizeof(tmp), 1);
+    if (n <= 0) break;
+    sshScpErrAppend(slot, tmp, (size_t)n);
+  }
+}
+
+static void sshScpReleaseSlot(byte slot) {
+  if (slot > 3) return;
+  if (sshChannels[slot] != NULL && sshSubsystems[slot] == SSH_SUB_SCP) {
+    ssh_channel_close(sshChannels[slot]);
+    ssh_channel_free(sshChannels[slot]);
+    sshChannels[slot] = NULL;
+  }
+  memset(&sshScpFiles[slot], 0, sizeof(sshScpFiles[slot]));
+}
+
+static bool sshScpWriteBytes(byte slot, const uint8_t *data, size_t len) {
+  ssh_channel ch = sshChannels[slot];
+  if (!ch) return false;
+  size_t sent = 0;
+  while (sent < len) {
+    int n = ssh_channel_write(ch, data + sent, (uint32_t)(len - sent));
+    if (n <= 0) return false;
+    sent += (size_t)n;
+  }
+  return true;
+}
+
+// Returns: 1 = byte read, 0 = channel EOF, -1 = session/channel error, -2 = timeout.
+static int sshScpWaitByte(byte slot, unsigned int timeoutMs, uint8_t *outByte) {
+  ssh_channel ch = sshChannels[slot];
+  if (!ch) return -1;
+  unsigned long start = millis();
+  for (;;) {
+    sshScpDrainStderr(slot, ch);
+    uint8_t b = 0;
+    int n = ssh_channel_read_nonblocking(ch, &b, 1, 0);
+    if (n > 0) {
+      *outByte = b;
+      return 1;
+    }
+    if (n == SSH_ERROR) return -1;
+    if (n == SSH_EOF || ssh_channel_is_eof(ch)) {
+      sshScpDrainStderr(slot, ch);
+      return 0;
+    }
+    if ((unsigned long)(millis() - start) >= timeoutMs) return -2;
+    delay(1);
+  }
+}
+
+// Reads one protocol line (without the trailing newline). Returns length,
+// -1 on error/EOF, or -2 on timeout.
+static int sshScpReadLine(byte slot, char *line, size_t lineMax, unsigned int timeoutMs) {
+  ssh_channel ch = sshChannels[slot];
+  if (!ch || lineMax < 2) return -1;
+  size_t len = 0;
+  bool overflow = false;
+  unsigned long start = millis();
+  for (;;) {
+    sshScpDrainStderr(slot, ch);
+    uint8_t b = 0;
+    int n = ssh_channel_read_nonblocking(ch, &b, 1, 0);
+    if (n > 0) {
+      if (b == '\n') {
+        if (overflow) return -1;
+        line[len] = '\0';
+        return (int)len;
+      }
+      if (b == '\r') continue;
+      if (len + 1 < lineMax) line[len++] = (char)b;
+      else overflow = true;
+    } else if (n == SSH_ERROR) {
+      return -1;
+    } else if (n == SSH_EOF || ssh_channel_is_eof(ch)) {
+      sshScpDrainStderr(slot, ch);
+      return -1;
+    }
+    if ((unsigned long)(millis() - start) >= timeoutMs) return -2;
+    if (n <= 0) delay(1);
+  }
+}
+
+static bool sshScpParseOct(const char *s, const char **end, uint32_t *out) {
+  uint32_t v = 0;
+  const char *p = s;
+  if (*p < '0' || *p > '7') return false;
+  while (*p >= '0' && *p <= '7') {
+    v = (v << 3) | (uint32_t)(*p - '0');
+    if (v > 0xFFFF) return false;
+    ++p;
+  }
+  *end = p;
+  *out = v;
+  return true;
+}
+
+static bool sshScpParseDec64(const char *s, const char **end, uint64_t *out) {
+  uint64_t v = 0;
+  const char *p = s;
+  if (*p < '0' || *p > '9') return false;
+  while (*p >= '0' && *p <= '9') {
+    uint8_t d = (uint8_t)(*p - '0');
+    if (v > (UINT64_MAX - d) / 10) return false;
+    v = v * 10 + d;
+    ++p;
+  }
+  *end = p;
+  *out = v;
+  return true;
+}
+
+// Quote a remote SCP path so ordinary paths work on POSIX shells (Linux, macOS),
+// Windows cmd.exe and PowerShell without shell/OS detection:
+//  - simple paths: no quotes;
+//  - paths with spaces or other harmless punctuation: double quotes;
+//  - exotica (shell metacharacters, control chars, trailing/consecutive
+//    backslashes): POSIX single-quote escaping (safe on POSIX and PowerShell;
+//    cmd.exe still treats single quotes literally for such paths).
+static bool sshScpBuildCommand(char *out, size_t outSize, const char *verb, const char *path) {
+  size_t pathLen = strlen(path);
+  bool rawSafe = true;
+  bool doubleSafe = true;
+  for (size_t i = 0; i < pathLen; ++i) {
+    unsigned char c = (unsigned char)path[i];
+    bool raw = (c >= 0x80) ||
+               (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') ||
+               c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '+';
+    if (!raw) rawSafe = false;
+    bool dbl;
+    if (c >= 0x80) dbl = true;
+    else if (c < 0x20 || c == 0x7F) dbl = false;
+    else if (c == '"' || c == '$' || c == '`' || c == '%' || c == '!' || c == '^') dbl = false;
+    else dbl = true;
+    if (!dbl) doubleSafe = false;
+  }
+  // Inside double quotes, POSIX shells treat backslash specially before
+  // $, `, ", \, or newline. The first three are already excluded above.
+  // Reject trailing backslashes (which would escape the closing quote) and
+  // consecutive backslashes (whose meaning differs between POSIX and Windows).
+  if (doubleSafe) {
+    if (pathLen && path[pathLen - 1] == '\\') doubleSafe = false;
+    for (size_t i = 0; i + 1 < pathLen; ++i) {
+      if (path[i] == '\\' && path[i + 1] == '\\') {
+        doubleSafe = false;
+        break;
+      }
+    }
+  }
+  byte quoteMode = rawSafe ? 0 : (doubleSafe ? 1 : 2);
+
+  size_t prefixLen = 4 + strlen(verb) + 1; // "scp " + verb + " "
+  size_t need = prefixLen;
+  if (quoteMode == 0) {
+    need += pathLen;
+  } else if (quoteMode == 1) {
+    need += pathLen + 2;
+  } else {
+    need += 2; // opening and closing single quotes
+    for (size_t i = 0; i < pathLen; ++i)
+      need += (path[i] == '\'') ? 4 : 1;
+  }
+  need += 1; // NUL terminator
+  if (need > outSize) return false;
+
+  size_t pos = 0;
+  const char *p = "scp ";
+  while (*p) out[pos++] = *p++;
+  p = verb;
+  while (*p) out[pos++] = *p++;
+  out[pos++] = ' ';
+
+  if (quoteMode == 0) {
+    memcpy(out + pos, path, pathLen);
+    pos += pathLen;
+  } else if (quoteMode == 1) {
+    out[pos++] = '"';
+    memcpy(out + pos, path, pathLen);
+    pos += pathLen;
+    out[pos++] = '"';
+  } else {
+    out[pos++] = '\'';
+    for (size_t i = 0; i < pathLen; ++i) {
+      if (path[i] == '\'') {
+        out[pos++] = '\''; out[pos++] = '\\'; out[pos++] = '\''; out[pos++] = '\'';
+      } else {
+        out[pos++] = path[i];
+      }
+    }
+    out[pos++] = '\'';
+  }
+  out[pos] = '\0';
+  return true;
+}
+
+static byte sshScpOpenChannel(byte slot, byte receive, const char *path, uint64_t fileSize, uint16_t fileMode) {
+  const char *base = path;
+  for (const char *p = path; *p; ++p) {
+    if (*p == '/' || *p == '\\')
+      base = p + 1;
+  }
+  if (receive) {
+    if (*base == '\0') return UNAPI_ERR_INV_PARAM;
+  } else {
+    if (*base == '\0' || strchr(base, '\n') != NULL || strchr(base, '\r') != NULL)
+      return UNAPI_ERR_INV_PARAM;
+    if (base[0] == '.' && (base[1] == '\0' || (base[1] == '.' && base[2] == '\0')))
+      return UNAPI_ERR_INV_PARAM;
+  }
+
+  size_t pathLen = strlen(path);
+  size_t cmdCap = 12 + pathLen * 4; // "scp -t '" + quoted path + "'\0"
+  if (cmdCap < pathLen) return SSH_ERR_NO_RSS; // overflow guard
+  char *cmd = (char *)malloc(cmdCap);
+  if (cmd == NULL) return SSH_ERR_NO_RSS;
+  if (!sshScpBuildCommand(cmd, cmdCap, receive ? "-f" : "-t", path)) {
+    free(cmd);
+    return UNAPI_ERR_INV_PARAM;
+  }
+
+  ssh_session session = sshSessions[slot];
+  ssh_channel ch = ssh_channel_new(session);
+  if (ch == NULL) { free(cmd); return SSH_ERR_NO_RSS; }
+  if (ssh_channel_open_session(ch) != SSH_OK) {
+    ssh_channel_free(ch);
+    free(cmd);
+    return SSH_ERR_FILE_IO;
+  }
+  sshChannels[slot] = ch;
+  memset(&sshScpFiles[slot], 0, sizeof(sshScpFiles[slot]));
+  sshScpFiles[slot].active = 1;
+  sshScpFiles[slot].receive = receive;
+  sshScpFiles[slot].transferred = 0;
+
+  int execRc = ssh_channel_request_exec(ch, cmd);
+  free(cmd);
+  if (execRc != SSH_OK) {
+    sshScpReleaseSlot(slot);
+    return SSH_ERR_FILE_IO;
+  }
+
+  uint8_t b = 0;
+  if (receive) {
+    uint8_t zero = 0;
+    if (!sshScpWriteBytes(slot, &zero, 1)) {
+      byte e = SSH_ERR_FILE_IO;
+      sshScpReleaseSlot(slot);
+      return e;
+    }
+    char line[SSH_SCP_LINE_MAX];
+    for (;;) {
+      int ll = sshScpReadLine(slot, line, sizeof(line), SSH_SCP_OPEN_TIMEOUT);
+      if (ll < 0) {
+        byte e = SSH_ERR_FILE_IO;
+        if (sshScpFiles[slot].errLen) e = sshScpMapError(slot);
+        sshScpReleaseSlot(slot);
+        return e;
+      }
+      if (line[0] == 1 || line[0] == 2) {
+        sshScpErrAppend(slot, line + 1, (size_t)ll > 0 ? (size_t)ll - 1 : 0);
+        byte e = sshScpMapError(slot);
+        sshScpReleaseSlot(slot);
+        return e;
+      }
+      if (line[0] == 'T') {
+        if (!sshScpWriteBytes(slot, &zero, 1)) {
+          sshScpReleaseSlot(slot);
+          return SSH_ERR_FILE_IO;
+        }
+        continue;
+      }
+      if (line[0] != 'C') {
+        sshScpErrAppend(slot, line, (size_t)ll);
+        sshScpReleaseSlot(slot);
+        return SSH_ERR_FILE_IO;
+      }
+      const char *p = line + 1;
+      const char *end = NULL;
+      uint32_t mode = 0;
+      uint64_t size = 0;
+      if (!sshScpParseOct(p, &end, &mode) || *end != ' ') {
+        sshScpReleaseSlot(slot);
+        return SSH_ERR_FILE_IO;
+      }
+      p = end + 1;
+      if (!sshScpParseDec64(p, &end, &size) || *end != ' ') {
+        sshScpReleaseSlot(slot);
+        return SSH_ERR_FILE_IO;
+      }
+      p = end + 1;
+      if (*p == '\0') {
+        sshScpReleaseSlot(slot);
+        return SSH_ERR_FILE_IO;
+      }
+      sshScpFiles[slot].fileSize = size;
+      sshScpFiles[slot].fileMode = (uint16_t)mode;
+      sshScpFiles[slot].state = SSH_SCP_STATE_RECV_NEED_ACK;
+      return UNAPI_ERR_OK;
+    }
+  } else {
+    int r = sshScpWaitByte(slot, SSH_SCP_OPEN_TIMEOUT, &b);
+    if (r != 1 || b != 0) {
+      if (r == 1 && (b == 1 || b == 2)) {
+        char line[SSH_SCP_LINE_MAX];
+        int ll = sshScpReadLine(slot, line, sizeof(line), SSH_SCP_OPEN_TIMEOUT);
+        if (ll > 0) sshScpErrAppend(slot, line, (size_t)ll);
+      }
+      byte e = sshScpFiles[slot].errLen ? sshScpMapError(slot) : SSH_ERR_FILE_IO;
+      sshScpReleaseSlot(slot);
+      return e;
+    }
+    uint16_t useMode = fileMode ? (uint16_t)(fileMode & 07777) : (uint16_t)0644;
+    char hdr[64];
+    int hl = snprintf(hdr, sizeof(hdr), "C%04o %llu ", (unsigned int)useMode,
+                      (unsigned long long)fileSize);
+    if (hl <= 0 || (size_t)hl >= sizeof(hdr)) {
+      sshScpReleaseSlot(slot);
+      return SSH_ERR_FILE_IO;
+    }
+    if (!sshScpWriteBytes(slot, (const uint8_t *)hdr, (size_t)hl) ||
+        !sshScpWriteBytes(slot, (const uint8_t *)base, strlen(base)) ||
+        !sshScpWriteBytes(slot, (const uint8_t *)"\n", 1)) {
+      sshScpReleaseSlot(slot);
+      return SSH_ERR_FILE_IO;
+    }
+    b = 0;
+    r = sshScpWaitByte(slot, SSH_SCP_OPEN_TIMEOUT, &b);
+    if (r != 1 || b != 0) {
+      if (r == 1 && (b == 1 || b == 2)) {
+        char line[SSH_SCP_LINE_MAX];
+        int ll = sshScpReadLine(slot, line, sizeof(line), SSH_SCP_OPEN_TIMEOUT);
+        if (ll > 0) sshScpErrAppend(slot, line, (size_t)ll);
+      }
+      byte e = sshScpFiles[slot].errLen ? sshScpMapError(slot) : SSH_ERR_FILE_IO;
+      sshScpReleaseSlot(slot);
+      return e;
+    }
+    sshScpFiles[slot].fileSize = fileSize;
+    sshScpFiles[slot].fileMode = useMode;
+    sshScpFiles[slot].state = SSH_SCP_STATE_SEND;
+    return UNAPI_ERR_OK;
+  }
+}
+
+static byte sshScpOpen(byte connNum, byte flags, const byte *param, unsigned int paramLen, byte *outInfo) {
+  if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
+  byte slot = connNum - 1;
+  if (btConnections[slot] != CONN_SSH || sshSessions[slot] == NULL)
+    return UNAPI_ERR_NO_CONN;
+  if (sshSubsystems[slot] != SSH_SUB_SCP || !ssh_is_connected(sshSessions[slot]))
+    return UNAPI_ERR_CONN_STATE;
+  if (sshPendingHashValid[slot] || sshPendingValid[slot])
+    return UNAPI_ERR_CONN_STATE;
+  if (sshScpFiles[slot].active) return UNAPI_ERR_CONN_STATE;
+  if (flags & 0xFE) return UNAPI_ERR_INV_PARAM;
+  if (paramLen < 12) return UNAPI_ERR_INV_PARAM;
+
+  uint64_t fileSize = 0;
+  for (byte i = 0; i < 8; ++i)
+    fileSize |= ((uint64_t)param[i]) << (i * 8);
+  uint16_t fileMode = (uint16_t)param[8] | ((uint16_t)param[9] << 8);
+  const char *path = (const char *)(param + 10);
+  size_t maxPath = paramLen - 10;
+  size_t pathLen = 0;
+  while (pathLen < maxPath && path[pathLen] != '\0') ++pathLen;
+  if (pathLen == 0 || pathLen >= maxPath) return UNAPI_ERR_INV_PARAM;
+
+  byte receive = (flags & 0x01) ? 1 : 0;
+  byte result = sshScpOpenChannel(slot, receive, path, fileSize, fileMode);
+  if (result != UNAPI_ERR_OK) return result;
+
+  uint64_t outSize = sshScpFiles[slot].fileSize;
+  uint16_t outMode = sshScpFiles[slot].fileMode;
+  for (byte i = 0; i < 8; ++i)
+    outInfo[i] = (byte)((outSize >> (i * 8)) & 0xFF);
+  outInfo[8] = (byte)(outMode & 0xFF);
+  outInfo[9] = (byte)((outMode >> 8) & 0xFF);
+  return UNAPI_ERR_OK;
+}
+
+static byte sshScpRead(byte connNum, byte *buf, uint16_t maxSize, uint16_t *outLen) {
+  *outLen = 0;
+  if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
+  byte slot = connNum - 1;
+  if (btConnections[slot] != CONN_SSH || sshSessions[slot] == NULL)
+    return UNAPI_ERR_NO_CONN;
+  if (sshSubsystems[slot] != SSH_SUB_SCP) return UNAPI_ERR_CONN_STATE;
+  SshScpFileState *st = &sshScpFiles[slot];
+  if (!st->active || !st->receive) return UNAPI_ERR_CONN_STATE;
+  if (st->state == SSH_SCP_STATE_ERROR) return SSH_ERR_FILE_IO;
+  if (st->state == SSH_SCP_STATE_RECV_DONE) return UNAPI_ERR_OK;
+  if (maxSize == 0) return UNAPI_ERR_NO_DATA;
+  ssh_channel ch = sshChannels[slot];
+  if (!ch) return UNAPI_ERR_CONN_STATE;
+  if (maxSize > SSH_SCP_MAX_CHUNK) maxSize = SSH_SCP_MAX_CHUNK;
+
+  if (st->state == SSH_SCP_STATE_RECV_NEED_ACK) {
+    uint8_t zero = 0;
+    if (!sshScpWriteBytes(slot, &zero, 1)) {
+      st->state = SSH_SCP_STATE_ERROR;
+      return SSH_ERR_FILE_IO;
+    }
+    st->state = (st->fileSize == 0) ? SSH_SCP_STATE_RECV_EOF_WAIT : SSH_SCP_STATE_RECV_DATA;
+  }
+
+  if (st->state == SSH_SCP_STATE_RECV_DATA) {
+    uint64_t rem = st->fileSize - st->transferred;
+    uint32_t want = maxSize;
+    if (rem < want) want = (uint32_t)rem;
+    if (want == 0) {
+      st->state = SSH_SCP_STATE_RECV_EOF_WAIT;
+    } else {
+      sshScpDrainStderr(slot, ch);
+      int n = ssh_channel_read_nonblocking(ch, buf, want, 0);
+      if (n > 0) {
+        st->transferred += (uint64_t)n;
+        *outLen = (uint16_t)n;
+        if (st->transferred >= st->fileSize)
+          st->state = SSH_SCP_STATE_RECV_EOF_WAIT;
+        return UNAPI_ERR_OK;
+      }
+      if (n == SSH_ERROR || n == SSH_EOF || ssh_channel_is_eof(ch)) {
+        st->state = SSH_SCP_STATE_ERROR;
+        return SSH_ERR_FILE_IO;
+      }
+      return UNAPI_ERR_NO_DATA;
+    }
+  }
+
+  if (st->state == SSH_SCP_STATE_RECV_EOF_WAIT) {
+    uint8_t b = 0;
+    sshScpDrainStderr(slot, ch);
+    int n = ssh_channel_read_nonblocking(ch, &b, 1, 0);
+    if (n > 0) {
+      if (b == 0) {
+        uint8_t zero = 0;
+        if (!sshScpWriteBytes(slot, &zero, 1)) {
+          st->state = SSH_SCP_STATE_ERROR;
+          return SSH_ERR_FILE_IO;
+        }
+        st->state = SSH_SCP_STATE_RECV_DONE;
+        return UNAPI_ERR_OK;
+      }
+      if (b == 1 || b == 2) {
+        char line[SSH_SCP_LINE_MAX];
+        int ll = sshScpReadLine(slot, line, sizeof(line), SSH_SCP_CLOSE_TIMEOUT);
+        if (ll > 0) sshScpErrAppend(slot, line, (size_t)ll);
+      }
+      st->state = SSH_SCP_STATE_ERROR;
+      return SSH_ERR_FILE_IO;
+    }
+    if (n == SSH_ERROR || n == SSH_EOF || ssh_channel_is_eof(ch)) {
+      st->state = SSH_SCP_STATE_ERROR;
+      return SSH_ERR_FILE_IO;
+    }
+    return UNAPI_ERR_NO_DATA;
+  }
+  return UNAPI_ERR_CONN_STATE;
+}
+
+static byte sshScpWrite(byte connNum, const byte *data, uint16_t len, uint16_t *outLen) {
+  *outLen = 0;
+  if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
+  byte slot = connNum - 1;
+  if (btConnections[slot] != CONN_SSH || sshSessions[slot] == NULL)
+    return UNAPI_ERR_NO_CONN;
+  if (sshSubsystems[slot] != SSH_SUB_SCP) return UNAPI_ERR_CONN_STATE;
+  SshScpFileState *st = &sshScpFiles[slot];
+  if (!st->active || st->receive || st->state != SSH_SCP_STATE_SEND)
+    return UNAPI_ERR_CONN_STATE;
+  if (len == 0) return UNAPI_ERR_OK;
+  uint64_t remaining = st->fileSize - st->transferred;
+  if ((uint64_t)len > remaining) return UNAPI_ERR_INV_OPER;
+  if (len > SSH_SCP_MAX_CHUNK) len = SSH_SCP_MAX_CHUNK;
+  ssh_channel ch = sshChannels[slot];
+  if (!ch) return UNAPI_ERR_CONN_STATE;
+  sshScpDrainStderr(slot, ch);
+  uint32_t win = ssh_channel_window_size(ch);
+  if (win == 0) return UNAPI_ERR_BUFFER;
+  if ((uint32_t)len > win) len = (uint16_t)win;
+  int n = ssh_channel_write(ch, data, len);
+  if (n < 0) {
+    st->state = SSH_SCP_STATE_ERROR;
+    return SSH_ERR_FILE_IO;
+  }
+  if (n == 0) return UNAPI_ERR_NO_DATA;
+  st->transferred += (uint64_t)n;
+  *outLen = (uint16_t)n;
+  return UNAPI_ERR_OK;
+}
+
+static byte sshScpClose(byte connNum) {
+  if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
+  byte slot = connNum - 1;
+  if (btConnections[slot] != CONN_SSH || sshSessions[slot] == NULL)
+    return UNAPI_ERR_NO_CONN;
+  if (sshSubsystems[slot] != SSH_SUB_SCP) return UNAPI_ERR_CONN_STATE;
+  SshScpFileState *st = &sshScpFiles[slot];
+  if (!st->active) return UNAPI_ERR_CONN_STATE;
+  byte result = SSH_ERR_FILE_IO;
+  if (st->receive) {
+    if (st->state == SSH_SCP_STATE_RECV_DONE) {
+      result = UNAPI_ERR_OK;
+    } else if (st->transferred != st->fileSize) {
+      result = SSH_ERR_FILE_IO;
+    } else {
+      if (st->state == SSH_SCP_STATE_RECV_NEED_ACK) {
+        uint8_t zero = 0;
+        if (!sshScpWriteBytes(slot, &zero, 1))
+          st->state = SSH_SCP_STATE_ERROR;
+        else
+          st->state = SSH_SCP_STATE_RECV_EOF_WAIT;
+      }
+      if (st->state == SSH_SCP_STATE_RECV_EOF_WAIT) {
+        uint8_t b = 0;
+        int r = sshScpWaitByte(slot, SSH_SCP_CLOSE_TIMEOUT, &b);
+        if (r == 1 && b == 0) {
+          uint8_t zero = 0;
+          if (sshScpWriteBytes(slot, &zero, 1)) {
+            st->state = SSH_SCP_STATE_RECV_DONE;
+            result = UNAPI_ERR_OK;
+          } else {
+            st->state = SSH_SCP_STATE_ERROR;
+          }
+        } else {
+          if (r == 1 && (b == 1 || b == 2)) {
+            char line[SSH_SCP_LINE_MAX];
+            int ll = sshScpReadLine(slot, line, sizeof(line), SSH_SCP_CLOSE_TIMEOUT);
+            (void)ll;
+          }
+          st->state = SSH_SCP_STATE_ERROR;
+        }
+      }
+    }
+  } else {
+    if (st->state == SSH_SCP_STATE_SEND && st->transferred == st->fileSize) {
+      uint8_t zero = 0;
+      if (sshScpWriteBytes(slot, &zero, 1)) {
+        uint8_t b = 0;
+        int r = sshScpWaitByte(slot, SSH_SCP_CLOSE_TIMEOUT, &b);
+        if (r == 1 && b == 0) {
+          result = UNAPI_ERR_OK;
+        } else {
+          if (r == 1 && (b == 1 || b == 2)) {
+            char line[SSH_SCP_LINE_MAX];
+            int ll = sshScpReadLine(slot, line, sizeof(line), SSH_SCP_CLOSE_TIMEOUT);
+            (void)ll;
+          }
+          st->state = SSH_SCP_STATE_ERROR;
+        }
+      } else {
+        st->state = SSH_SCP_STATE_ERROR;
+      }
+    }
+  }
+  sshScpReleaseSlot(slot);
+  return result;
 }
 
 static byte sshSetTermType(byte type) {
@@ -2263,6 +2929,10 @@ void received_data_parser () {
            case SSH_KEY_EXPORT:
            case SSH_KEY_IMPORT:
            case SSH_KEY_INFO:
+           case SSH_SCP_OPEN:
+           case SSH_SCP_READ_DATA:
+           case SSH_SCP_WRITE_DATA:
+           case SSH_SCP_CLOSE:
               btState = RX_PARSER_WAIT_DATA_SIZE;
              btCmdInternalStep = 0;
              break;
@@ -2785,6 +3455,7 @@ proccesscmd:
             Serial.write(6);
             // Capability flags ENABLED:
             // 0 - PTY
+            // 2 - SCP
             // 3 - RAW
             // 8 - Built-in TCP/IP
             // 9 - Connection pool shared with built-in TCP/IP
@@ -2793,7 +3464,7 @@ proccesscmd:
             // 14 - Support Key Import/Export (SSH_KEY_IMPORT, SSH_KEY_EXPORT)
             // 11 is disabled (keyboard-interactive removed)
             // 12 and 15 are always 0 (reserved)
-            Serial.write(B00001001); //flags LSB
+            Serial.write(B00001101); //flags LSB
             Serial.write(B01100111); //flags MSB (bits 8,9,10,13,14)
             Serial.write(4); //Max 4 simultaneous SSH conns
             Serial.write(4 - checkOpenConnections()); //Free SSH conns
@@ -3854,6 +4525,69 @@ proccesscmd:
           } else {
             SendResponse(btCommand, result, 0, 0);
           }
+        }
+        break;
+
+        case SSH_SCP_OPEN:
+        {
+          if (uiCmdDataLen < 3) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte result = sshScpOpen(btCommandData[0], btCommandData[1],
+                                   btCommandData + 2, uiCmdDataLen - 2, btCommandData);
+          if (result == UNAPI_ERR_OK) {
+            SendResponse(btCommand, result, 10, btCommandData);
+          } else {
+            SendResponse(btCommand, result, 0, 0);
+          }
+        }
+        break;
+
+        case SSH_SCP_READ_DATA:
+        {
+          if (uiCmdDataLen < 3) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          uint16_t maxSize = (uint16_t)btCommandData[1] | ((uint16_t)btCommandData[2] << 8);
+          uint16_t rcvLen = 0;
+          byte result = sshScpRead(btCommandData[0], btCommandData, maxSize, &rcvLen);
+          if (result == UNAPI_ERR_OK) {
+            SendResponse(btCommand, result, rcvLen, btCommandData);
+          } else {
+            SendResponse(btCommand, result, 0, 0);
+          }
+        }
+        break;
+
+        case SSH_SCP_WRITE_DATA:
+        {
+          if (uiCmdDataLen < 1) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          uint16_t dataLen = (uint16_t)(uiCmdDataLen - 1);
+          uint16_t written = 0;
+          byte result = sshScpWrite(btCommandData[0], btCommandData + 1, dataLen, &written);
+          if (result == UNAPI_ERR_OK) {
+            btCommandData[0] = (byte)(written & 0xFF);
+            btCommandData[1] = (byte)((written >> 8) & 0xFF);
+            SendResponse(btCommand, result, 2, btCommandData);
+          } else {
+            SendResponse(btCommand, result, 0, 0);
+          }
+        }
+        break;
+
+        case SSH_SCP_CLOSE:
+        {
+          if (uiCmdDataLen < 1) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte result = sshScpClose(btCommandData[0]);
+          SendResponse(btCommand, result, 0, 0);
         }
         break;
 

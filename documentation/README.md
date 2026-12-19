@@ -96,6 +96,18 @@ Copyright (c) 2019 - 2026 Oduvaldo Pavan Junior ( ducasp@ gmail.com ) All rights
         17. [SSH_SCP_READ](#cusshscpread)
         18. [SSH_SCP_WRITE](#cusshscpwrite)
         19. [SSH_SCP_CLOSE](#cusshscpclose)
+        20. [SSH_SFTP_OPEN](#cusshsftpopen)
+        21. [SSH_SFTP_READ](#cusshsftpread)
+        22. [SSH_SFTP_WRITE](#cusshsftpwrite)
+        23. [SSH_SFTP_CLOSE](#cusshsftpclose)
+        24. [SSH_SFTP_SEEK](#cusshsftpseek)
+        25. [SSH_SFTP_OPENDIR](#cusshsftpopendir)
+        26. [SSH_SFTP_READDIR](#cusshsftpreaddir)
+        27. [SSH_SFTP_CLOSEDIR](#cusshsftpclosedir)
+        28. [SSH_SFTP_MKDIR](#cusshsftpmkdir)
+        29. [SSH_SFTP_RMDIR](#cusshsftprmdir)
+        30. [SSH_SFTP_REMOVE](#cusshsftpremove)
+        31. [SSH_SFTP_RENAME](#cusshsftprename)
      4. [Vendor Commands](#uvendorcommands)
         1. [UDP_STATEX](#cuudpstatex)
         2. [TELEMETRY](#cutelemetry)
@@ -1665,11 +1677,11 @@ Information to be retrieved:
 | 4 - 5    | Capabilities Flags                | 16 bits value (LSB MSB).                                                        |
 | 6        | Max. Connections                  | 1 byte value                                                                    |
 | 7        | Free Connections                  | 1 byte value                                                                    |
-| 8 - 9    | Max data per SSH data transfer function (SSH_SEND, SSH_RCV, SSH_SCP_READ, SSH_SCP_WRITE, SSH_KEY_EXPORT, SSH_KEY_IMPORT) | 16 bits value (LSB MSB) |
+| 8 - 9    | Max data per SSH data transfer function (SSH_SEND, SSH_RCV, SSH_SCP_READ, SSH_SCP_WRITE, SSH_SFTP_READ, SSH_SFTP_WRITE, SSH_SFTP_READDIR, SSH_KEY_EXPORT, SSH_KEY_IMPORT) | 16 bits value (LSB MSB) |
 
 Capability flags:
 - Bit 0: PTY subsystem
-- Bit 1: SFTP subsystem (not implemented)
+- Bit 1: SFTP subsystem
 - Bit 2: SCP subsystem
 - Bit 3: RAW subsystem
 - Bit 8: Built-in TCP/IP
@@ -1701,12 +1713,14 @@ Subsystem values:
 | Value | Description |
 |:-----:| ----------- |
 | 0     | PTY |
-| 1     | SFTP (not implemented) |
+| 1     | SFTP |
 | 2     | SCP |
 | 4     | RAW |
 | 3, 5-255 | Reserved |
 
 For subsystem 2 (SCP), `SSH_OPEN` only establishes the TCP connection, performs the SSH handshake and authenticates. File transfer operations use `SSH_SCP_OPEN`, `SSH_SCP_READ`, `SSH_SCP_WRITE` and `SSH_SCP_CLOSE`. The connection stays open between files while in the Connected state; use `SSH_CLOSE` to end it. `SSH_SEND` and `SSH_RCV` return error 12 on SCP connections.
+
+For subsystem 1 (SFTP), `SSH_OPEN` performs the same connect/handshake/authentication only. The persistent SFTP subsystem channel is opened and initialized (SFTP v3 `INIT`/`VERSION` handshake) before the first SFTP routine runs. SFTP file and directory operations use `SSH_SFTP_OPEN` through `SSH_SFTP_RENAME` as documented below. The connection stays in the Connected state with `available = 0`; use `SSH_CLOSE` to end it. `SSH_SEND` and `SSH_RCV` return error 12 on SFTP connections.
 
 Flags byte:
 - Bit 0: Authentication method (0 = password, 1 = public key)
@@ -1800,7 +1814,7 @@ This command will retrieve the state of an existing SSH connection.
 | 4        | Connection state                | 1 byte value (0=Closed, 1=Connecting, 2=Authenticating, 3=Connected, 4=Error, 5=AuthChallenge, 6=HostUnknown)               |
 | 5 - 6    | Total available incoming bytes  | 16 bits value (LSB MSB)                                                                                                    |
 
-State 5 (AuthChallenge) is defined by the specification but is not produced by this implementation. For SCP connections the available-bytes field is always 0.
+State 5 (AuthChallenge) is defined by the specification but is not produced by this implementation. For SCP and SFTP connections the available-bytes field is always 0.
 
 #### <a name="cusshsend"></a> SSH_SEND
 
@@ -1828,7 +1842,7 @@ This command will send data (stdin) over an existing SSH connection.
 | Position | Function      | Value                                                                                                                                                                    |
 |:--------:| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 0        | CMD_BYTE      | 85                                                                                                                                                                       |
-| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not Connected, or SCP connection)<br/>13 - Insufficient buffer space |
+| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not Connected, or SCP/SFTP connection)<br/>13 - Insufficient buffer space |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response: always 0x0000                                                                                               |
 
 #### <a name="cusshrcv"></a> SSH_RCV
@@ -1857,7 +1871,7 @@ This command will retrieve data (stdout/stderr) received from an existing SSH co
 | Position | Function      | Value                                                                                                                                                                          |
 |:--------:| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 0        | CMD_BYTE      | 86                                                                                                                                                                             |
-| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>3 - No data available<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not Connected, or SCP connection) |
+| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>3 - No data available<br/>4 - Invalid parameters: not enough input data<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - Invalid connection state (not Connected, or SCP/SFTP connection) |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response                                                                                                                    |
 |          |               | This part of response only exists if error code and response size are 0                                                                                                        |
 | 4 - X    | Received Data | Data retrieved                                                                                                                                                                 |
@@ -2262,6 +2276,240 @@ Whether this command succeeds or fails, no SCP file remains open on the connecti
 | 0        | CMD_BYTE      | 93                                                                                    |
 | 1        | Error Code    | 0 - Ok: transfer completed and file closed<br/>1 - SCP subsystem not implemented<br/>4 - Invalid parameters: missing input<br/>11 - Connection number is not open or is not an SSH connection<br/>12 - No SCP file is open on the connection<br/>138 - Transfer was incomplete or the remote SCP operation failed |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB): always 0x0000                                               |
+
+### <a name="cusshsftpprotocol"></a> SSH SFTP wire protocol
+
+The SFTP UNAPI functions use wire command bytes `0x94` to `0x9F` (148 to 159), which are the UNAPI function numbers (20 to 31) with the 8th bit set. Open the SSH connection with subsystem byte 1. `SSH_OPEN` only connects, performs the SSH handshake and authenticates; the firmware opens the persistent `sftp` subsystem channel and performs the SFTP v3 `INIT`/`VERSION` handshake before the first SFTP routine runs.
+
+SFTP connections stay in the Connected state with `available = 0`. `SSH_SEND` and `SSH_RCV` return error 12 on SFTP connections. Handles are non-zero bytes assigned by the firmware, shared by file and directory handles, and limited to 8 open handles per connection. A handle remains valid until its `CLOSE`/`CLOSEDIR` command or until `SSH_CLOSE` ends the connection. The firmware keeps only per-handle server handle, direction, position, declared size, mode and the remainder of the current directory reply; it does not cache file content or pre-list directories. Runtime SFTP state is allocated on the first SFTP operation and released on `SSH_CLOSE` or reset.
+
+Common error codes used by the SFTP commands:
+
+- `0` - OK
+- `3` - No data available yet (client may retry where a read or write allows it)
+- `4` - Invalid parameters, reserved flag, empty path, missing NUL terminator, or missing input
+- `11` - Connection number is not an open SSH connection
+- `12` - Connection is not in the Connected state, is not an SFTP connection, the handle is not open, or the handle has the wrong file/directory type or direction
+- `13` - Buffer too small (used by `SSH_SFTP_READDIR`, see below)
+- `15` - Write would exceed the declared file size
+- `127` - Not enough memory or no free SFTP handle
+- `136` - Remote path not found
+- `137` - Remote permission denied
+- `138` - Remote SFTP operation, subsystem initialization, or protocol failure
+
+Remote paths are passed unchanged as raw bytes followed by a NUL terminator; SFTP paths are not shell-quoted. Directory entry names are returned unchanged as raw NUL-terminated bytes.
+
+#### <a name="cusshsftpopen"></a> SSH_SFTP_OPEN
+
+Opens one remote file for SFTP send or receive.
+
+*Input Parameters:*
+
+| Position | Function          | Value |
+|:--------:| ----------------- | ----- |
+| 0        | Connection Number | 1 byte value |
+| 1        | Transfer Flags    | 1 byte value: bit 0 = 0 send / 1 receive; bit 1 (send only) = 1 preserve an existing file without truncating, create if missing; bits 2-7 reserved, must be zero |
+| 2 - 9    | File Size         | 64-bit unsigned value, LSB first. Send: final remote file size. Receive: ignored on input. |
+| 10 - 11  | Permission Mode   | 16-bit value, LSB first. Send: requested mode (0 = default 0644); receive: ignored on input. |
+| 12 - X   | Remote Path       | Zero-terminated string |
+
+*Response Structure:*
+
+| Position | Function      | Value |
+|:--------:| ------------- | ----- |
+| 0        | CMD_BYTE      | 148 |
+| 1        | Error Code    | 0 - Ok; 4 - Invalid parameters/reserved flags/empty path; 11 - No connection; 12 - Wrong connection state; 127 - No free handle/memory; 136 - Remote file not found; 137 - Permission denied; 138 - Remote/protocol failure |
+| 2 - 3    | Response Size | 16 bits value (MSB LSB). `0x000B` on success, `0x0000` on error |
+| 4        | File Handle   | 1 byte non-zero handle on success |
+| 5 - 12   | File Size     | 64-bit unsigned value, LSB first, reported from remote `FSTAT` for receive or echoed declared size for send |
+| 13 - 14  | Permission Mode | 16-bit value, LSB first, reported from remote `FSTAT` for receive or the selected send mode |
+
+For receive, the firmware issues an internal `FSTAT` after opening and returns the remote file size and mode. For send, bit 1 (preserve) opens an existing file without truncating and truncates it to the declared final size with an internal `FSETSTAT` when the file is closed successfully; without bit 1 the file is created or truncated at open. A preserve send file can be resumed with `SSH_SFTP_SEEK`.
+
+#### <a name="cusshsftpread"></a> SSH_SFTP_READ
+
+Reads data from a receive file handle at its current position.
+
+*Input Parameters:*
+
+| Position | Function          | Value |
+|:--------:| ----------------- | ----- |
+| 0        | Connection Number | 1 byte value |
+| 1        | File Handle       | 1 byte value |
+| 2 - 3    | Maximum Size      | 16 bits value (LSB MSB) |
+
+*Response Structure:*
+
+| Position | Function      | Value |
+|:--------:| ------------- | ----- |
+| 0        | CMD_BYTE      | 149 |
+| 1        | Error Code    | 0 - Ok; 3 - No data available yet; 4 - Invalid parameters; 11 - No connection; 12 - Wrong state/handle/not receive; 138 - Remote/protocol failure |
+| 2 - 3    | Response Size | Number of data bytes, `0x0000` at end of file or on error |
+| 4 - X    | Data          | Data read (zero or more bytes) |
+
+The implementation uses the lower of the requested size and 2048 bytes and limits reads to the remaining declared file size. `ERR_OK` with zero data bytes means the declared end of file has been reached. `ERR_NO_DATA` may be retried.
+
+#### <a name="cusshsftpwrite"></a> SSH_SFTP_WRITE
+
+Writes data to a send file handle at its current position.
+
+*Input Parameters:*
+
+| Position | Function          | Value |
+|:--------:| ----------------- | ----- |
+| 0        | Connection Number | 1 byte value |
+| 1        | File Handle       | 1 byte value |
+| 2 - X    | Data              | Data bytes to write |
+
+*Response Structure:*
+
+| Position | Function      | Value |
+|:--------:| ------------- | ----- |
+| 0        | CMD_BYTE      | 150 |
+| 1        | Error Code    | 0 - Ok; 3/13 - Retry later; 4 - Invalid parameters; 11 - No connection; 12 - Wrong state/handle/not send; 15 - Would exceed declared file size; 138 - Remote/protocol failure |
+| 2 - 3    | Response Size | `0x0002` on success, `0x0000` on error |
+| 4 - 5    | Bytes Written | 16 bits value (LSB MSB), no more than 2048 per call |
+
+The implementation uses the lower of the supplied data length and 2048 bytes. If the effective write would extend beyond the declared file size, error 15 is returned and no data is written. A zero-length write returns error 0 and `BC = 0`.
+
+#### <a name="cusshsftpclose"></a> SSH_SFTP_CLOSE
+
+Closes an open SFTP file handle and releases its firmware state.
+
+*Input Parameters:*
+
+| Position | Function          | Value |
+|:--------:| ----------------- | ----- |
+| 0        | Connection Number | 1 byte value |
+| 1        | File Handle       | 1 byte value |
+
+*Response Structure:* CMD_BYTE 151, Error Code (0 - Ok, 4 - Invalid parameters, 11 - No connection, 12 - Handle not open/not a file, 138 - Transfer incomplete or remote failure), Response Size 0.
+
+The transfer is complete only when the current position equals the declared file size. If not, the remote handle is still closed and released, and error 138 is returned. On a successful close of a preserve send file, the firmware truncates the remote file to the declared size with internal `FSETSTAT` before closing. After the call, whether it succeeded or failed, the handle is no longer open; the SSH connection and other handles remain usable.
+
+#### <a name="cusshsftpseek"></a> SSH_SFTP_SEEK
+
+Sets the current file position for an open file handle.
+
+*Input Parameters:*
+
+| Position | Function          | Value |
+|:--------:| ----------------- | ----- |
+| 0        | Connection Number | 1 byte value |
+| 1        | File Handle       | 1 byte value |
+| 2 - 9    | Absolute Offset   | 64-bit unsigned value, LSB first |
+
+*Response Structure:* CMD_BYTE 152, Error Code (0 - Ok, 4 - Invalid parameters or offset greater than declared file size, 11 - No connection, 12 - Handle not open/wrong type), Response Size 0.
+
+The offset is absolute from the start of the file and must be in the range 0 to the declared file size. SEEK is handled locally in the firmware (no SFTP request is sent); the client is responsible for existing remote bytes before a forward seek on a send file and for the local prefix on a receive file.
+
+#### <a name="cusshsftpopendir"></a> SSH_SFTP_OPENDIR
+
+Opens a remote directory for enumeration.
+
+*Input Parameters:*
+
+| Position | Function          | Value |
+|:--------:| ----------------- | ----- |
+| 0        | Connection Number | 1 byte value |
+| 1 - X    | Remote Path       | Zero-terminated string |
+
+*Response Structure:*
+
+| Position | Function      | Value |
+|:--------:| ------------- | ----- |
+| 0        | CMD_BYTE      | 153 |
+| 1        | Error Code    | 0 - Ok; 4 - Invalid parameters/empty path; 11 - No connection; 12 - Wrong connection state; 127 - No free handle/memory; 136 - Directory not found; 137 - Permission denied; 138 - Remote/protocol failure |
+| 2 - 3    | Response Size | `0x0001` on success, `0x0000` on error |
+| 4        | Directory Handle | 1 byte non-zero handle on success |
+
+The implementation does not pre-list directory entries when opening the directory.
+
+#### <a name="cusshsftpreaddir"></a> SSH_SFTP_READDIR
+
+Returns the next directory entry from an open directory handle.
+
+*Input Parameters:*
+
+| Position | Function          | Value |
+|:--------:| ----------------- | ----- |
+| 0        | Connection Number | 1 byte value |
+| 1        | Directory Handle  | 1 byte value |
+| 2 - 3    | Maximum Size      | 16 bits value (LSB MSB), must not be zero |
+
+*Response Structure:*
+
+| Position | Function      | Value |
+|:--------:| ------------- | ----- |
+| 0        | CMD_BYTE      | 154 |
+| 1        | Error Code    | 0 - Ok; 3 - No data available yet; 4 - Invalid parameters/max size zero; 11 - No connection; 12 - Wrong state/handle/not a directory; 13 - Buffer too small; 138 - Remote/protocol failure |
+| 2 - 3    | Response Size | Entry length on success; 0 for end of directory; `0x0002` for error 13; 0 for errors |
+| 4 - X    | Entry Data    | One directory entry on success, or 2-byte required size (LSB MSB) for error 13 |
+
+An entry is a 16-byte header followed by the NUL-terminated raw name:
+
+| Offset | Size | Field |
+|:------:|:----:| ----- |
+| 0 | 1 | Attribute flags: bit 0 size valid, bit 1 permission mode valid, bit 2 modification time valid, bits 3-7 zero |
+| 1 | 1 | Entry type: 0 unknown, 1 regular file, 2 directory, 3 symbolic link, 4 other |
+| 2 | 8 | File size, 64-bit unsigned value, LSB first (0 if unavailable) |
+| 10 | 2 | Unix permission mode, 16-bit value, LSB first (0 if unavailable) |
+| 12 | 4 | Modification time, 32-bit unsigned value, LSB first, Unix epoch seconds (0 if unavailable) |
+| 16 | variable | Raw entry name, NUL-terminated |
+
+The implementation uses the lower of the requested maximum and 2048 bytes. If an entry does not fit, error 13 is returned, no data is copied, BC contains the required size in the two response bytes, and the entry remains pending for the next call. `ERR_OK` with zero data bytes means the directory is exhausted. The SFTP server may return several names in one reply; the firmware keeps the remainder of the current reply per directory handle and returns one entry per call.
+
+#### <a name="cusshsftpclosedir"></a> SSH_SFTP_CLOSEDIR
+
+Closes a directory handle and releases its state.
+
+*Input Parameters:* connection number (1 byte), directory handle (1 byte).
+
+*Response Structure:* CMD_BYTE 155, Error Code (0 - Ok, 4 - Invalid parameters, 11 - No connection, 12 - Handle not open/not a directory, 138 - Remote close failure), Response Size 0. The handle is released even if remote close fails.
+
+#### <a name="cusshsftpmkdir"></a> SSH_SFTP_MKDIR
+
+Creates a remote directory; parent directories are not created automatically.
+
+*Input Parameters:*
+
+| Position | Function          | Value |
+|:--------:| ----------------- | ----- |
+| 0        | Connection Number | 1 byte value |
+| 1 - 2    | Permission Mode   | 16-bit value, LSB first (0 = default 0755) |
+| 3 - X    | Remote Path       | Zero-terminated string |
+
+*Response Structure:* CMD_BYTE 156, Error Code (0 - Ok, 4 - Invalid parameters/empty path, 11 - No connection, 12 - Wrong connection state, 136 - Parent or path not found, 137 - Permission denied, 138 - Remote/protocol failure), Response Size 0.
+
+#### <a name="cusshsftprmdir"></a> SSH_SFTP_RMDIR
+
+Removes an empty remote directory.
+
+*Input Parameters:* connection number (1 byte), zero-terminated remote path.
+
+*Response Structure:* CMD_BYTE 157, Error Code (0 - Ok, 4 - Invalid parameters/empty path, 11 - No connection, 12 - Wrong connection state, 136 - Directory not found, 137 - Permission denied, 138 - Remote/protocol failure such as a non-empty directory), Response Size 0.
+
+#### <a name="cusshsftpremove"></a> SSH_SFTP_REMOVE
+
+Deletes a remote file.
+
+*Input Parameters:* connection number (1 byte), zero-terminated remote path.
+
+*Response Structure:* CMD_BYTE 158, Error Code (0 - Ok, 4 - Invalid parameters/empty path, 11 - No connection, 12 - Wrong connection state, 136 - File not found, 137 - Permission denied, 138 - Remote/protocol failure), Response Size 0.
+
+#### <a name="cusshsftprename"></a> SSH_SFTP_RENAME
+
+Renames or moves a remote file or directory.
+
+*Input Parameters:*
+
+| Position | Function          | Value |
+|:--------:| ----------------- | ----- |
+| 0        | Connection Number | 1 byte value |
+| 1 - X    | Old Remote Path   | Zero-terminated string |
+| X+1 - Y  | New Remote Path   | Zero-terminated string |
+
+*Response Structure:* CMD_BYTE 159, Error Code (0 - Ok, 4 - Invalid parameters/empty path/missing NUL, 11 - No connection, 12 - Wrong connection state, 136 - Old path not found, 137 - Permission denied, 138 - Remote/protocol failure), Response Size 0. Whether an existing destination is replaced depends on the remote SFTP server.
 
 ### <a name="uvendorcommands"></a> Vendor Commands
 

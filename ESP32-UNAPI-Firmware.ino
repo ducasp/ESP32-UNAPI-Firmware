@@ -76,6 +76,11 @@ struct lwip_sock {
 };
 extern "C" struct lwip_sock *lwip_socket_dbg_get_socket(int fd);
 
+struct SshSftpHandle;
+struct SshSftpSlot;
+struct SshSftpReader;
+struct SshSftpAttrs;
+
 #define HTTP_PACKET_SIZE 2048
 SET_LOOP_TASK_STACK_SIZE(65536); // 64KB stack — best balance for DRAM vs headroom
 unsigned char uchTLSHost[256];
@@ -505,6 +510,7 @@ struct SshScpFileState {
 };
 static SshScpFileState sshScpFiles[4];
 static void sshScpReleaseSlot(byte slot);
+static void sshSftpReleaseSlot(byte slot);
 
 void setUartSpeed(){
   Serial.flush();
@@ -1273,6 +1279,7 @@ void WarmBoot() {
   for (bti=0;bti<4;++bti)
   {
     sshScpReleaseSlot(bti);
+    sshSftpReleaseSlot(bti);
     if (btConnections[bti] == CONN_SSH) {
       if (sshChannels[bti] != NULL) {
         ssh_channel_close(sshChannels[bti]);
@@ -1406,7 +1413,7 @@ static void sshImportCleanup() {
 
 static byte sshFinishSession(byte slot, ssh_session session, ssh_channel channel) {
     bool channelWasOpen = (channel != NULL);
-    if (sshSubsystems[slot] == SSH_SUB_SCP) {
+    if (sshSubsystems[slot] == SSH_SUB_SCP || sshSubsystems[slot] == SSH_SUB_SFTP) {
         if (channel != NULL) {
             ssh_channel_close(channel);
             ssh_channel_free(channel);
@@ -1617,7 +1624,8 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
 
   // Subsystem: 
   byte subsystem = params[6];
-  if ((subsystem != SSH_SUB_PTY) && (subsystem != SSH_SUB_RAW) && (subsystem != SSH_SUB_SCP))
+  if ((subsystem != SSH_SUB_PTY) && (subsystem != SSH_SUB_RAW) &&
+      (subsystem != SSH_SUB_SCP) && (subsystem != SSH_SUB_SFTP))
     return UNAPI_ERR_NOT_IMP;
   // Flags:
   // bit 0: auth method (0=password, 1=public key)
@@ -1813,9 +1821,9 @@ static byte sshAddKnownHost(byte connNum) {
     }
   }
 
-  // SCP opens its own channel per file in SSH_SCP_OPEN; other subsystems
+  // SCP and SFTP open their own channels lazily; other subsystems
   // need their channel set up now.
-  if (subsystem != SSH_SUB_SCP) {
+  if (subsystem != SSH_SUB_SCP && subsystem != SSH_SUB_SFTP) {
     channel = ssh_channel_new(session);
     if (channel == NULL) goto fail_cleanup;
     if (ssh_channel_open_session(channel) != SSH_OK) { ssh_channel_free(channel); goto fail_cleanup; }
@@ -1844,6 +1852,7 @@ static byte sshClose(byte connNum) {
   if (btConnections[slot] != CONN_SSH) return UNAPI_ERR_NO_CONN;
 
   sshScpReleaseSlot(slot);
+  sshSftpReleaseSlot(slot);
   if (sshChannels[slot] != NULL) {
     ssh_channel_close(sshChannels[slot]);
     ssh_channel_free(sshChannels[slot]);
@@ -1875,7 +1884,7 @@ static byte sshState(byte connNum, uint8_t *state, uint16_t *avail) {
     return UNAPI_ERR_OK;
   }
 
-  if (sshSubsystems[slot] == SSH_SUB_SCP) {
+  if (sshSubsystems[slot] == SSH_SUB_SCP || sshSubsystems[slot] == SSH_SUB_SFTP) {
     *state = ssh_is_connected(sshSessions[slot]) ? SSH_CONNECTED : SSH_CLOSED;
     *avail = 0;
     return UNAPI_ERR_OK;
@@ -1899,7 +1908,8 @@ static byte sshSend(byte connNum, byte *data, unsigned int len) {
   if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
   byte slot = connNum - 1;
   if (btConnections[slot] != CONN_SSH) return UNAPI_ERR_NO_CONN;
-  if (sshSubsystems[slot] == SSH_SUB_SCP) return UNAPI_ERR_CONN_STATE;
+  if (sshSubsystems[slot] == SSH_SUB_SCP || sshSubsystems[slot] == SSH_SUB_SFTP)
+    return UNAPI_ERR_CONN_STATE;
   if (sshChannels[slot] == NULL || !ssh_channel_is_open(sshChannels[slot]))
     return UNAPI_ERR_CONN_STATE;
 
@@ -1913,7 +1923,8 @@ static byte sshReceive(byte connNum, byte *buf, uint16_t maxSize, uint16_t *outL
   if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
   byte slot = connNum - 1;
   if (btConnections[slot] != CONN_SSH) return UNAPI_ERR_NO_CONN;
-  if (sshSubsystems[slot] == SSH_SUB_SCP) return UNAPI_ERR_CONN_STATE;
+  if (sshSubsystems[slot] == SSH_SUB_SCP || sshSubsystems[slot] == SSH_SUB_SFTP)
+    return UNAPI_ERR_CONN_STATE;
   if (sshChannels[slot] == NULL || !ssh_channel_is_open(sshChannels[slot]))
     return UNAPI_ERR_CONN_STATE;
 
@@ -2537,6 +2548,1085 @@ static byte sshScpClose(byte connNum) {
   return result;
 }
 
+// ======================== SSH SFTP protocol ========================
+#define SSH_SFTP_PKT_MAX       2240
+#define SSH_SFTP_MAX_HANDLES   8
+#define SSH_SFTP_HANDLE_MAX    64
+#define SSH_SFTP_MAX_IO        2048
+#define SSH_SFTP_TIMEOUT       10000UL
+
+enum SshSftpHandleTypes {
+  SSH_SFTP_HTYPE_NONE = 0,
+  SSH_SFTP_HTYPE_FILE = 1,
+  SSH_SFTP_HTYPE_DIR = 2
+};
+
+enum SshSftpPacketTypes {
+  SSH_FXP_INIT = 1,
+  SSH_FXP_VERSION = 2,
+  SSH_FXP_OPEN = 3,
+  SSH_FXP_CLOSE = 4,
+  SSH_FXP_READ = 5,
+  SSH_FXP_WRITE = 6,
+  SSH_FXP_FSTAT = 8,
+  SSH_FXP_FSETSTAT = 10,
+  SSH_FXP_OPENDIR = 11,
+  SSH_FXP_READDIR = 12,
+  SSH_FXP_REMOVE = 13,
+  SSH_FXP_MKDIR = 14,
+  SSH_FXP_RMDIR = 15,
+  SSH_FXP_RENAME = 18,
+  SSH_FXP_STATUS = 101,
+  SSH_FXP_HANDLE = 102,
+  SSH_FXP_DATA = 103,
+  SSH_FXP_NAME = 104,
+  SSH_FXP_ATTRS = 105
+};
+
+#define SSH_FXF_READ    0x00000001UL
+#define SSH_FXF_WRITE   0x00000002UL
+#define SSH_FXF_CREAT   0x00000008UL
+#define SSH_FXF_TRUNC   0x00000010UL
+
+#define SSH_FILEXFER_ATTR_SIZE         0x00000001UL
+#define SSH_FILEXFER_ATTR_UIDGID       0x00000002UL
+#define SSH_FILEXFER_ATTR_PERMISSIONS  0x00000004UL
+#define SSH_FILEXFER_ATTR_ACMODTIME    0x00000008UL
+#define SSH_FILEXFER_ATTR_EXTENDED     0x80000000UL
+
+struct SshSftpHandle {
+  uint8_t used;
+  uint8_t type;
+  uint8_t direction;       // 0 = send, 1 = receive
+  uint8_t preserve;        // send bit 1: do not truncate existing file
+  uint8_t serverHandleLen;
+  uint8_t serverHandle[SSH_SFTP_HANDLE_MAX];
+  uint64_t position;
+  uint64_t fileSize;
+  uint16_t mode;
+  uint8_t eof;
+  uint32_t dirRemainCount;
+  uint8_t *dirRemain;
+  uint32_t dirRemainLen;
+  uint32_t dirRemainOff;
+};
+
+struct SshSftpSlot {
+  uint8_t initialized;
+  uint8_t failed;
+  uint32_t nextReqId;
+  uint8_t *pkt;
+  uint32_t pktCap;
+  SshSftpHandle handles[SSH_SFTP_MAX_HANDLES];
+};
+
+static SshSftpSlot *sshSftpSlots[4] = {NULL, NULL, NULL, NULL};
+
+struct SshSftpAttrs {
+  uint32_t flags;
+  uint64_t size;
+  uint32_t mode;
+  uint32_t mtime;
+  bool hasSize;
+  bool hasMode;
+  bool hasMtime;
+};
+
+struct SshSftpReader {
+  const uint8_t *p;
+  uint32_t len;
+  uint32_t off;
+};
+
+static uint32_t sftpBe32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t sftpBe64(const uint8_t *p) {
+  return ((uint64_t)sftpBe32(p) << 32) | (uint64_t)sftpBe32(p + 4);
+}
+
+static void sftpPutBe32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static bool sftpPutU8(uint8_t *pkt, size_t *pos, uint8_t v) {
+  if (*pos + 1 > SSH_SFTP_PKT_MAX) return false;
+  pkt[(*pos)++] = v;
+  return true;
+}
+
+static bool sftpPutU32(uint8_t *pkt, size_t *pos, uint32_t v) {
+  if (*pos + 4 > SSH_SFTP_PKT_MAX) return false;
+  sftpPutBe32(pkt + *pos, v);
+  *pos += 4;
+  return true;
+}
+
+static bool sftpPutU64(uint8_t *pkt, size_t *pos, uint64_t v) {
+  if (*pos + 8 > SSH_SFTP_PKT_MAX) return false;
+  sftpPutBe32(pkt + *pos, (uint32_t)(v >> 32));
+  sftpPutBe32(pkt + *pos + 4, (uint32_t)v);
+  *pos += 8;
+  return true;
+}
+
+static bool sftpPutString(uint8_t *pkt, size_t *pos, const uint8_t *data, size_t len) {
+  if (len > 0xFFFFFFFFUL) return false;
+  if (!sftpPutU32(pkt, pos, (uint32_t)len)) return false;
+  if (*pos + len > SSH_SFTP_PKT_MAX) return false;
+  if (len) memcpy(pkt + *pos, data, len);
+  *pos += len;
+  return true;
+}
+
+static bool sftpRdU8(SshSftpReader *r, uint8_t *v) {
+  if (r->len - r->off < 1) return false;
+  *v = r->p[r->off++];
+  return true;
+}
+
+static bool sftpRdU32(SshSftpReader *r, uint32_t *v) {
+  if (r->len - r->off < 4) return false;
+  *v = sftpBe32(r->p + r->off);
+  r->off += 4;
+  return true;
+}
+
+static bool sftpRdU64(SshSftpReader *r, uint64_t *v) {
+  if (r->len - r->off < 8) return false;
+  *v = sftpBe64(r->p + r->off);
+  r->off += 8;
+  return true;
+}
+
+static bool sftpRdString(SshSftpReader *r, const uint8_t **data, uint32_t *len) {
+  uint32_t l;
+  if (!sftpRdU32(r, &l)) return false;
+  if (l > r->len - r->off) return false;
+  *data = r->p + r->off;
+  *len = l;
+  r->off += l;
+  return true;
+}
+
+static bool sftpSkipString(SshSftpReader *r) {
+  const uint8_t *d;
+  uint32_t l;
+  return sftpRdString(r, &d, &l);
+}
+
+static bool sftpReadAttrs(SshSftpReader *r, SshSftpAttrs *a) {
+  memset(a, 0, sizeof(*a));
+  uint32_t flags;
+  if (!sftpRdU32(r, &flags)) return false;
+  a->flags = flags;
+  if (flags & SSH_FILEXFER_ATTR_SIZE) {
+    if (!sftpRdU64(r, &a->size)) return false;
+    a->hasSize = true;
+  }
+  if (flags & SSH_FILEXFER_ATTR_UIDGID) {
+    uint32_t uid, gid;
+    if (!sftpRdU32(r, &uid) || !sftpRdU32(r, &gid)) return false;
+  }
+  if (flags & SSH_FILEXFER_ATTR_PERMISSIONS) {
+    if (!sftpRdU32(r, &a->mode)) return false;
+    a->hasMode = true;
+  }
+  if (flags & SSH_FILEXFER_ATTR_ACMODTIME) {
+    uint32_t atime;
+    if (!sftpRdU32(r, &atime) || !sftpRdU32(r, &a->mtime)) return false;
+    a->hasMtime = true;
+  }
+  if (flags & SSH_FILEXFER_ATTR_EXTENDED) {
+    uint32_t count;
+    if (!sftpRdU32(r, &count)) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!sftpSkipString(r) || !sftpSkipString(r)) return false;
+    }
+  }
+  return true;
+}
+
+static void sftpPutLE16(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+}
+
+static void sftpPutLE32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+static void sftpPutLE64(uint8_t *p, uint64_t v) {
+  for (byte i = 0; i < 8; ++i)
+    p[i] = (uint8_t)(v >> (i * 8));
+}
+
+static bool sftpWriteBytes(byte slot, const uint8_t *data, size_t len) {
+  ssh_channel ch = sshChannels[slot];
+  if (!ch) return false;
+  size_t sent = 0;
+  while (sent < len) {
+    int n = ssh_channel_write(ch, data + sent, (uint32_t)(len - sent));
+    if (n <= 0) return false;
+    sent += (size_t)n;
+  }
+  return true;
+}
+
+static int sftpReadExact(byte slot, uint8_t *buf, size_t len, unsigned long timeoutMs) {
+  ssh_channel ch = sshChannels[slot];
+  if (!ch) return -1;
+  unsigned long start = millis();
+  size_t got = 0;
+  while (got < len) {
+    int n = ssh_channel_read_nonblocking(ch, buf + got, (uint32_t)(len - got), 0);
+    if (n > 0) {
+      got += (size_t)n;
+      continue;
+    }
+    if (n == SSH_ERROR || n == SSH_EOF || ssh_channel_is_eof(ch))
+      return -1;
+    if (n < 0 && n != SSH_AGAIN)
+      return -1;
+    if ((unsigned long)(millis() - start) >= timeoutMs)
+      return -2;
+    delay(1);
+  }
+  return 0;
+}
+
+static void sftpFail(byte slot) {
+  if (slot < 4 && sshSftpSlots[slot] != NULL)
+    sshSftpSlots[slot]->failed = 1;
+}
+
+static int sftpRecvPacket(byte slot, unsigned long timeoutMs, uint32_t *payloadLen) {
+  SshSftpSlot *st = sshSftpSlots[slot];
+  if (!st) return -1;
+  uint8_t hdr[4];
+  int r = sftpReadExact(slot, hdr, 4, timeoutMs);
+  if (r != 0) return r;
+  uint32_t len = sftpBe32(hdr);
+  if (len < 1 || len > 65532UL) return -1;
+  uint32_t need = len + 4;
+  if (need > st->pktCap) {
+    uint8_t *np = (uint8_t *)realloc(st->pkt, need);
+    if (np == NULL) return -1;
+    st->pkt = np;
+    st->pktCap = need;
+  }
+  memcpy(st->pkt, hdr, 4);
+  r = sftpReadExact(slot, st->pkt + 4, len, timeoutMs);
+  if (r != 0) return r;
+  *payloadLen = len;
+  return 0;
+}
+
+static void sftpFinalizePacket(uint8_t *pkt, size_t totalLen) {
+  sftpPutBe32(pkt, (uint32_t)(totalLen - 4));
+}
+
+static bool sftpBeginRequest(byte slot, uint8_t type, uint32_t *reqId, size_t *pos) {
+  SshSftpSlot *st = sshSftpSlots[slot];
+  if (!st || !st->initialized || st->failed) return false;
+  uint32_t id = st->nextReqId++;
+  if (id == 0) id = st->nextReqId++;
+  *reqId = id;
+  *pos = 4;
+  if (!sftpPutU8(st->pkt, pos, type)) return false;
+  return sftpPutU32(st->pkt, pos, id);
+}
+
+static int sftpSendReceive(byte slot, size_t totalLen, uint32_t reqId, uint32_t *payloadLen) {
+  SshSftpSlot *st = sshSftpSlots[slot];
+  if (!st || !st->initialized || st->failed) return -1;
+  sftpFinalizePacket(st->pkt, totalLen);
+  if (!sftpWriteBytes(slot, st->pkt, totalLen)) {
+    sftpFail(slot);
+    return -1;
+  }
+  uint32_t plen = 0;
+  if (sftpRecvPacket(slot, SSH_SFTP_TIMEOUT, &plen) != 0) {
+    sftpFail(slot);
+    return -1;
+  }
+  if (plen < 5 || sftpBe32(st->pkt + 5) != reqId) {
+    sftpFail(slot);
+    return -1;
+  }
+  *payloadLen = plen;
+  return 0;
+}
+
+static void sftpReaderAfterId(byte slot, uint32_t payloadLen, SshSftpReader *out) {
+  out->p = sshSftpSlots[slot]->pkt + 4;
+  out->len = payloadLen;
+  out->off = 5;
+}
+
+static byte sftpMapStatus(uint32_t code) {
+  if (code == 0) return UNAPI_ERR_OK;
+  if (code == 2) return SSH_ERR_FILE_NOT_FOUND;
+  if (code == 3) return SSH_ERR_FILE_PERM;
+  return SSH_ERR_FILE_IO;
+}
+
+static int sftpGetStatus(byte slot, uint32_t payloadLen, uint32_t *code) {
+  SshSftpSlot *st = sshSftpSlots[slot];
+  if (!st || payloadLen < 9 || st->pkt[4] != SSH_FXP_STATUS) return -1;
+  SshSftpReader r;
+  r.p = st->pkt + 4;
+  r.len = payloadLen;
+  r.off = 5; // skip type and request id
+  if (!sftpRdU32(&r, code)) return -1;
+  return 0;
+}
+
+static byte sftpStatusToError(byte slot, uint32_t payloadLen) {
+  uint32_t code = 0;
+  if (sftpGetStatus(slot, payloadLen, &code) != 0) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  return sftpMapStatus(code);
+}
+
+static void sftpReleaseHandle(SshSftpHandle *h) {
+  if (h->dirRemain) {
+    free(h->dirRemain);
+    h->dirRemain = NULL;
+  }
+  memset(h, 0, sizeof(*h));
+}
+
+static void sshSftpReleaseSlot(byte slot) {
+  if (slot > 3) return;
+  SshSftpSlot *st = sshSftpSlots[slot];
+  if (st != NULL) {
+    for (byte i = 0; i < SSH_SFTP_MAX_HANDLES; ++i) {
+      if (st->handles[i].dirRemain) free(st->handles[i].dirRemain);
+      memset(&st->handles[i], 0, sizeof(st->handles[i]));
+    }
+    if (st->pkt != NULL) free(st->pkt);
+    free(st);
+    sshSftpSlots[slot] = NULL;
+  }
+  if (sshChannels[slot] != NULL && sshSubsystems[slot] == SSH_SUB_SFTP) {
+    ssh_channel_close(sshChannels[slot]);
+    ssh_channel_free(sshChannels[slot]);
+    sshChannels[slot] = NULL;
+  }
+}
+
+static byte sftpValidateSlot(byte connNum, byte *slotOut) {
+  if (connNum < 1 || connNum > 4) return UNAPI_ERR_NO_CONN;
+  byte slot = connNum - 1;
+  if (btConnections[slot] != CONN_SSH || sshSessions[slot] == NULL)
+    return UNAPI_ERR_NO_CONN;
+  if (sshSubsystems[slot] != SSH_SUB_SFTP)
+    return UNAPI_ERR_CONN_STATE;
+  if (sshPendingHashValid[slot] || sshPendingValid[slot])
+    return UNAPI_ERR_CONN_STATE;
+  if (!ssh_is_connected(sshSessions[slot]))
+    return UNAPI_ERR_CONN_STATE;
+  *slotOut = slot;
+  return UNAPI_ERR_OK;
+}
+
+static byte sshSftpEnsureInit(byte slot) {
+  if (sshSftpSlots[slot] != NULL) {
+    if (sshSftpSlots[slot]->failed) return SSH_ERR_FILE_IO;
+    if (sshSftpSlots[slot]->initialized) return UNAPI_ERR_OK;
+  }
+  if (sshChannels[slot] == NULL) {
+    ssh_channel ch = ssh_channel_new(sshSessions[slot]);
+    if (ch == NULL) return SSH_ERR_NO_RSS;
+    if (ssh_channel_open_session(ch) != SSH_OK) {
+      ssh_channel_free(ch);
+      return SSH_ERR_FILE_IO;
+    }
+    if (ssh_channel_request_sftp(ch) != SSH_OK) {
+      ssh_channel_close(ch);
+      ssh_channel_free(ch);
+      return SSH_ERR_FILE_IO;
+    }
+    sshChannels[slot] = ch;
+  }
+  SshSftpSlot *st = (SshSftpSlot *)malloc(sizeof(SshSftpSlot));
+  if (st == NULL) {
+    ssh_channel_close(sshChannels[slot]);
+    ssh_channel_free(sshChannels[slot]);
+    sshChannels[slot] = NULL;
+    return SSH_ERR_NO_RSS;
+  }
+  memset(st, 0, sizeof(*st));
+  st->nextReqId = 1;
+  st->pkt = (uint8_t *)malloc(SSH_SFTP_PKT_MAX);
+  if (st->pkt == NULL) {
+    free(st);
+    ssh_channel_close(sshChannels[slot]);
+    ssh_channel_free(sshChannels[slot]);
+    sshChannels[slot] = NULL;
+    return SSH_ERR_NO_RSS;
+  }
+  st->pktCap = SSH_SFTP_PKT_MAX;
+  sshSftpSlots[slot] = st;
+
+  size_t pos = 4;
+  sftpPutU8(st->pkt, &pos, SSH_FXP_INIT);
+  sftpPutU32(st->pkt, &pos, 3);
+  sftpFinalizePacket(st->pkt, pos);
+  if (!sftpWriteBytes(slot, st->pkt, pos)) {
+    sshSftpReleaseSlot(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen = 0;
+  if (sftpRecvPacket(slot, SSH_SFTP_TIMEOUT, &plen) != 0) {
+    sshSftpReleaseSlot(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  if (plen < 5 || st->pkt[4] != SSH_FXP_VERSION ||
+      sftpBe32(st->pkt + 5) < 3) {
+    sshSftpReleaseSlot(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  st->initialized = 1;
+  return UNAPI_ERR_OK;
+}
+
+static SshSftpHandle *sftpAllocHandle(byte slot, byte *outHandle) {
+  SshSftpSlot *st = sshSftpSlots[slot];
+  if (!st) return NULL;
+  for (byte i = 0; i < SSH_SFTP_MAX_HANDLES; ++i) {
+    if (!st->handles[i].used) {
+      memset(&st->handles[i], 0, sizeof(st->handles[i]));
+      st->handles[i].used = 1;
+      *outHandle = (byte)(i + 1);
+      return &st->handles[i];
+    }
+  }
+  return NULL;
+}
+
+static SshSftpHandle *sftpGetHandle(byte slot, byte handleNum, byte expectedType) {
+  SshSftpSlot *st = sshSftpSlots[slot];
+  if (!st || handleNum == 0 || handleNum > SSH_SFTP_MAX_HANDLES) return NULL;
+  SshSftpHandle *h = &st->handles[handleNum - 1];
+  if (!h->used || h->type != expectedType) return NULL;
+  return h;
+}
+
+static bool sftpPutHandleString(uint8_t *pkt, size_t *pos, const SshSftpHandle *h) {
+  return sftpPutString(pkt, pos, h->serverHandle, h->serverHandleLen);
+}
+
+static bool sftpPutModeAttrs(uint8_t *pkt, size_t *pos, uint16_t mode) {
+  if (!sftpPutU32(pkt, pos, SSH_FILEXFER_ATTR_PERMISSIONS)) return false;
+  return sftpPutU32(pkt, pos, (uint32_t)(mode & 07777));
+}
+
+static byte sftpSendCloseHandle(byte slot, SshSftpHandle *h) {
+  uint32_t reqId;
+  size_t pos;
+  if (!sftpBeginRequest(slot, SSH_FXP_CLOSE, &reqId, &pos)) return SSH_ERR_FILE_IO;
+  if (!sftpPutHandleString(sshSftpSlots[slot]->pkt, &pos, h)) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen;
+  if (sftpSendReceive(slot, pos, reqId, &plen) != 0) return SSH_ERR_FILE_IO;
+  return sftpStatusToError(slot, plen);
+}
+
+static byte sshSftpOpen(byte connNum, byte flags, const byte *param, unsigned int paramLen,
+                        byte *outHandle, uint64_t *outSize, uint16_t *outMode) {
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  if (flags & 0xFC) return UNAPI_ERR_INV_PARAM;
+  bool receive = (flags & 0x01) != 0;
+  bool preserve = (flags & 0x02) != 0;
+  if (receive && preserve) return UNAPI_ERR_INV_PARAM;
+  if (paramLen < 12) return UNAPI_ERR_INV_PARAM;
+
+  uint64_t declaredSize = 0;
+  for (byte i = 0; i < 8; ++i)
+    declaredSize |= ((uint64_t)param[i]) << (i * 8);
+  uint16_t fileMode = (uint16_t)param[8] | ((uint16_t)param[9] << 8);
+  const char *path = (const char *)(param + 10);
+  size_t maxPath = paramLen - 10;
+  size_t pathLen = 0;
+  while (pathLen < maxPath && path[pathLen] != '\0') ++pathLen;
+  if (pathLen == 0 || pathLen >= maxPath) return UNAPI_ERR_INV_PARAM;
+
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpSlot *st = sshSftpSlots[slot];
+  byte handleNum = 0;
+  SshSftpHandle *h = sftpAllocHandle(slot, &handleNum);
+  if (!h) return SSH_ERR_NO_RSS;
+
+  uint32_t reqId;
+  size_t pos;
+  if (!sftpBeginRequest(slot, SSH_FXP_OPEN, &reqId, &pos)) {
+    sftpReleaseHandle(h);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t pflags = receive ? SSH_FXF_READ :
+      (SSH_FXF_WRITE | SSH_FXF_CREAT | (preserve ? 0 : SSH_FXF_TRUNC));
+  uint16_t useMode = fileMode ? (uint16_t)(fileMode & 07777) : (uint16_t)0644;
+  if (!sftpPutString(st->pkt, &pos, (const uint8_t *)path, pathLen) ||
+      !sftpPutU32(st->pkt, &pos, pflags) ||
+      !(receive ? sftpPutU32(st->pkt, &pos, 0) : sftpPutModeAttrs(st->pkt, &pos, useMode))) {
+    sftpReleaseHandle(h);
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen = 0;
+  if (sftpSendReceive(slot, pos, reqId, &plen) != 0) {
+    sftpReleaseHandle(h);
+    return SSH_ERR_FILE_IO;
+  }
+  if (st->pkt[4] == SSH_FXP_STATUS) {
+    byte e = sftpStatusToError(slot, plen);
+    sftpReleaseHandle(h);
+    return e;
+  }
+  if (st->pkt[4] != SSH_FXP_HANDLE) {
+    sftpFail(slot);
+    sftpReleaseHandle(h);
+    return SSH_ERR_FILE_IO;
+  }
+  SshSftpReader r;
+  sftpReaderAfterId(slot, plen, &r);
+  const uint8_t *sh;
+  uint32_t shLen;
+  if (!sftpRdString(&r, &sh, &shLen) || shLen == 0 || shLen > SSH_SFTP_HANDLE_MAX) {
+    sftpFail(slot);
+    sftpReleaseHandle(h);
+    return SSH_ERR_FILE_IO;
+  }
+  h->type = SSH_SFTP_HTYPE_FILE;
+  h->direction = receive ? 1 : 0;
+  h->preserve = preserve ? 1 : 0;
+  h->serverHandleLen = (uint8_t)shLen;
+  memcpy(h->serverHandle, sh, shLen);
+  h->position = 0;
+  h->mode = useMode;
+
+  if (receive) {
+    uint64_t rsize = 0;
+    uint16_t rmode = 0;
+    if (!sftpBeginRequest(slot, SSH_FXP_FSTAT, &reqId, &pos)) {
+      sftpReleaseHandle(h);
+      return SSH_ERR_FILE_IO;
+    }
+    if (!sftpPutHandleString(st->pkt, &pos, h) || sftpSendReceive(slot, pos, reqId, &plen) != 0) {
+      sftpReleaseHandle(h);
+      return SSH_ERR_FILE_IO;
+    }
+    if (st->pkt[4] == SSH_FXP_STATUS) {
+      byte e = sftpStatusToError(slot, plen);
+      if (e == UNAPI_ERR_OK) e = SSH_ERR_FILE_IO;
+      sftpSendCloseHandle(slot, h);
+      sftpReleaseHandle(h);
+      return e;
+    }
+    if (st->pkt[4] != SSH_FXP_ATTRS) {
+      sftpFail(slot);
+      sftpSendCloseHandle(slot, h);
+      sftpReleaseHandle(h);
+      return SSH_ERR_FILE_IO;
+    }
+    SshSftpReader ar;
+    sftpReaderAfterId(slot, plen, &ar);
+    SshSftpAttrs a;
+    if (!sftpReadAttrs(&ar, &a) || !a.hasSize) {
+      sftpFail(slot);
+      sftpSendCloseHandle(slot, h);
+      sftpReleaseHandle(h);
+      return SSH_ERR_FILE_IO;
+    }
+    rsize = a.size;
+    if (a.hasMode) rmode = (uint16_t)(a.mode & 07777);
+    h->fileSize = rsize;
+    h->mode = rmode;
+    declaredSize = rsize;
+  } else {
+    h->fileSize = declaredSize;
+    h->mode = useMode;
+  }
+
+  *outHandle = handleNum;
+  *outSize = declaredSize;
+  *outMode = h->mode;
+  return UNAPI_ERR_OK;
+}
+
+static byte sshSftpRead(byte connNum, byte handleNum, byte *buf, uint16_t maxSize, uint16_t *outLen) {
+  *outLen = 0;
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpHandle *h = sftpGetHandle(slot, handleNum, SSH_SFTP_HTYPE_FILE);
+  if (!h || h->direction != 1) return UNAPI_ERR_CONN_STATE;
+  if (h->position >= h->fileSize) return UNAPI_ERR_OK;
+  if (maxSize == 0) return UNAPI_ERR_NO_DATA;
+  if (maxSize > SSH_SFTP_MAX_IO) maxSize = SSH_SFTP_MAX_IO;
+  uint64_t rem = h->fileSize - h->position;
+  uint32_t want = maxSize;
+  if (rem < want) want = (uint32_t)rem;
+  if (want == 0) return UNAPI_ERR_OK;
+
+  SshSftpSlot *st = sshSftpSlots[slot];
+  uint32_t reqId;
+  size_t pos;
+  if (!sftpBeginRequest(slot, SSH_FXP_READ, &reqId, &pos) ||
+      !sftpPutHandleString(st->pkt, &pos, h) ||
+      !sftpPutU64(st->pkt, &pos, h->position) ||
+      !sftpPutU32(st->pkt, &pos, want)) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen = 0;
+  if (sftpSendReceive(slot, pos, reqId, &plen) != 0)
+    return SSH_ERR_FILE_IO;
+  if (st->pkt[4] == SSH_FXP_STATUS) {
+    uint32_t code = 0;
+    if (sftpGetStatus(slot, plen, &code) != 0) {
+      sftpFail(slot);
+      return SSH_ERR_FILE_IO;
+    }
+    if (code == 1) {
+      if (h->position >= h->fileSize) return UNAPI_ERR_OK;
+      return SSH_ERR_FILE_IO;
+    }
+    return sftpMapStatus(code);
+  }
+  if (st->pkt[4] != SSH_FXP_DATA) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  SshSftpReader r;
+  sftpReaderAfterId(slot, plen, &r);
+  const uint8_t *data;
+  uint32_t dlen = 0;
+  if (!sftpRdString(&r, &data, &dlen) || dlen == 0 || dlen > want ||
+      dlen > (h->fileSize - h->position)) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  memcpy(buf, data, dlen);
+  h->position += dlen;
+  *outLen = (uint16_t)dlen;
+  return UNAPI_ERR_OK;
+}
+
+static byte sshSftpWrite(byte connNum, byte handleNum, const byte *data,
+                         uint16_t len, uint16_t *outWritten) {
+  *outWritten = 0;
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpHandle *h = sftpGetHandle(slot, handleNum, SSH_SFTP_HTYPE_FILE);
+  if (!h || h->direction != 0) return UNAPI_ERR_CONN_STATE;
+  if (len == 0) return UNAPI_ERR_OK;
+  if (len > SSH_SFTP_MAX_IO) len = SSH_SFTP_MAX_IO;
+  uint64_t remaining = h->fileSize - h->position;
+  if ((uint64_t)len > remaining) return UNAPI_ERR_INV_OPER;
+
+  SshSftpSlot *st = sshSftpSlots[slot];
+  uint32_t reqId;
+  size_t pos;
+  if (!sftpBeginRequest(slot, SSH_FXP_WRITE, &reqId, &pos) ||
+      !sftpPutHandleString(st->pkt, &pos, h) ||
+      !sftpPutU64(st->pkt, &pos, h->position) ||
+      !sftpPutString(st->pkt, &pos, data, len)) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen = 0;
+  if (sftpSendReceive(slot, pos, reqId, &plen) != 0)
+    return SSH_ERR_FILE_IO;
+  if (st->pkt[4] != SSH_FXP_STATUS) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  byte e = sftpStatusToError(slot, plen);
+  if (e != UNAPI_ERR_OK) return e;
+  h->position += len;
+  *outWritten = len;
+  return UNAPI_ERR_OK;
+}
+
+static byte sshSftpSeek(byte connNum, byte handleNum, const byte *offsetPtr) {
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpHandle *h = sftpGetHandle(slot, handleNum, SSH_SFTP_HTYPE_FILE);
+  if (!h) return UNAPI_ERR_CONN_STATE;
+  uint64_t offset = 0;
+  for (byte i = 0; i < 8; ++i)
+    offset |= ((uint64_t)offsetPtr[i]) << (i * 8);
+  if (offset > h->fileSize) return UNAPI_ERR_INV_PARAM;
+  h->position = offset;
+  return UNAPI_ERR_OK;
+}
+
+static byte sshSftpClose(byte connNum, byte handleNum) {
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpHandle *h = sftpGetHandle(slot, handleNum, SSH_SFTP_HTYPE_FILE);
+  if (!h) return UNAPI_ERR_CONN_STATE;
+  bool complete = (h->position == h->fileSize);
+  byte result = complete ? UNAPI_ERR_OK : SSH_ERR_FILE_IO;
+  SshSftpSlot *st = sshSftpSlots[slot];
+
+  if (complete && h->direction == 0 && h->preserve) {
+    uint32_t reqId;
+    size_t pos;
+    if (!sftpBeginRequest(slot, SSH_FXP_FSETSTAT, &reqId, &pos) ||
+        !sftpPutHandleString(st->pkt, &pos, h) ||
+        !sftpPutU32(st->pkt, &pos, SSH_FILEXFER_ATTR_SIZE) ||
+        !sftpPutU64(st->pkt, &pos, h->fileSize)) {
+      sftpFail(slot);
+      result = SSH_ERR_FILE_IO;
+    } else {
+      uint32_t plen = 0;
+      if (sftpSendReceive(slot, pos, reqId, &plen) != 0 ||
+          st->pkt[4] != SSH_FXP_STATUS) {
+        sftpFail(slot);
+        result = SSH_ERR_FILE_IO;
+      } else if (sftpStatusToError(slot, plen) != UNAPI_ERR_OK) {
+        result = SSH_ERR_FILE_IO;
+      }
+    }
+  }
+
+  if (!st->failed) {
+    byte e = sftpSendCloseHandle(slot, h);
+    if (e != UNAPI_ERR_OK && result == UNAPI_ERR_OK)
+      result = e;
+  }
+  sftpReleaseHandle(h);
+  return result;
+}
+
+static byte sshSftpOpenDir(byte connNum, const char *path, byte *outHandle) {
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  if (!path || *path == '\0') return UNAPI_ERR_INV_PARAM;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpSlot *st = sshSftpSlots[slot];
+  byte handleNum = 0;
+  SshSftpHandle *h = sftpAllocHandle(slot, &handleNum);
+  if (!h) return SSH_ERR_NO_RSS;
+
+  size_t pathLen = strlen(path);
+  uint32_t reqId;
+  size_t pos;
+  if (!sftpBeginRequest(slot, SSH_FXP_OPENDIR, &reqId, &pos) ||
+      !sftpPutString(st->pkt, &pos, (const uint8_t *)path, pathLen)) {
+    sftpReleaseHandle(h);
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen = 0;
+  if (sftpSendReceive(slot, pos, reqId, &plen) != 0) {
+    sftpReleaseHandle(h);
+    return SSH_ERR_FILE_IO;
+  }
+  if (st->pkt[4] == SSH_FXP_STATUS) {
+    byte e = sftpStatusToError(slot, plen);
+    sftpReleaseHandle(h);
+    return e;
+  }
+  if (st->pkt[4] != SSH_FXP_HANDLE) {
+    sftpFail(slot);
+    sftpReleaseHandle(h);
+    return SSH_ERR_FILE_IO;
+  }
+  SshSftpReader r;
+  sftpReaderAfterId(slot, plen, &r);
+  const uint8_t *sh;
+  uint32_t shLen;
+  if (!sftpRdString(&r, &sh, &shLen) || shLen == 0 || shLen > SSH_SFTP_HANDLE_MAX) {
+    sftpFail(slot);
+    sftpReleaseHandle(h);
+    return SSH_ERR_FILE_IO;
+  }
+  h->type = SSH_SFTP_HTYPE_DIR;
+  h->serverHandleLen = (uint8_t)shLen;
+  memcpy(h->serverHandle, sh, shLen);
+  *outHandle = handleNum;
+  return UNAPI_ERR_OK;
+}
+
+static uint16_t sftpBuildDirEntry(uint8_t *out, uint16_t maxSize,
+                                  const uint8_t *name, uint32_t nameLen,
+                                  const SshSftpAttrs *a, bool *fits) {
+  size_t need = 16 + (size_t)nameLen + 1;
+  if (need > 0xFFFFUL) {
+    *fits = false;
+    return 0;
+  }
+  *fits = (need <= maxSize);
+  if (!*fits) return (uint16_t)need;
+
+  uint8_t flags = 0;
+  if (a->hasSize) flags |= 0x01;
+  if (a->hasMode) flags |= 0x02;
+  if (a->hasMtime) flags |= 0x04;
+  uint8_t type = 0;
+  if (a->hasMode) {
+    uint32_t fmt = a->mode & 0170000;
+    if (fmt == 0100000) type = 1;
+    else if (fmt == 0040000) type = 2;
+    else if (fmt == 0120000) type = 3;
+    else if (a->mode != 0) type = 4;
+  }
+  out[0] = flags;
+  out[1] = type;
+  sftpPutLE64(out + 2, a->hasSize ? a->size : 0);
+  sftpPutLE16(out + 10, a->hasMode ? (uint16_t)(a->mode & 07777) : 0);
+  sftpPutLE32(out + 12, a->hasMtime ? a->mtime : 0);
+  if (nameLen) memcpy(out + 16, name, nameLen);
+  out[16 + nameLen] = '\0';
+  return (uint16_t)need;
+}
+
+static bool sftpParseNameEntry(SshSftpReader *r, const uint8_t **name, uint32_t *nameLen,
+                               SshSftpAttrs *attrs) {
+  const uint8_t *longName;
+  uint32_t longLen;
+  if (!sftpRdString(r, name, nameLen)) return false;
+  if (!sftpRdString(r, &longName, &longLen)) return false;
+  return sftpReadAttrs(r, attrs);
+}
+
+static byte sftpDirBuildPending(byte slot, SshSftpHandle *h, uint8_t *out,
+                                uint16_t maxSize, uint16_t *outLen) {
+  SshSftpReader r;
+  r.p = h->dirRemain;
+  r.len = h->dirRemainLen;
+  r.off = h->dirRemainOff;
+  const uint8_t *name;
+  uint32_t nameLen;
+  SshSftpAttrs attrs;
+  if (!sftpParseNameEntry(&r, &name, &nameLen, &attrs)) {
+    if (h->dirRemain) { free(h->dirRemain); h->dirRemain = NULL; }
+    h->dirRemainLen = h->dirRemainOff = h->dirRemainCount = 0;
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t probeOff = r.off;
+  bool fits = false;
+  uint16_t need = sftpBuildDirEntry(out, maxSize, name, nameLen, &attrs, &fits);
+  if (!fits) {
+    if (need == 0) {
+      if (h->dirRemain) { free(h->dirRemain); h->dirRemain = NULL; }
+      h->dirRemainLen = h->dirRemainOff = h->dirRemainCount = 0;
+      sftpFail(slot);
+      return SSH_ERR_FILE_IO;
+    }
+    *outLen = need;
+    return UNAPI_ERR_BUFFER;
+  }
+  h->dirRemainOff = probeOff;
+  if (h->dirRemainCount > 0) --h->dirRemainCount;
+  if (h->dirRemainCount == 0 || h->dirRemainOff >= h->dirRemainLen) {
+    if (h->dirRemain) { free(h->dirRemain); h->dirRemain = NULL; }
+    h->dirRemainLen = h->dirRemainOff = h->dirRemainCount = 0;
+  }
+  *outLen = need;
+  return UNAPI_ERR_OK;
+}
+
+static byte sshSftpReadDir(byte connNum, byte handleNum, byte *out,
+                           uint16_t maxSize, uint16_t *outLen) {
+  *outLen = 0;
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpHandle *h = sftpGetHandle(slot, handleNum, SSH_SFTP_HTYPE_DIR);
+  if (!h) return UNAPI_ERR_CONN_STATE;
+  if (maxSize == 0) return UNAPI_ERR_INV_PARAM;
+  if (maxSize > SSH_SFTP_MAX_IO) maxSize = SSH_SFTP_MAX_IO;
+  if (h->eof) return UNAPI_ERR_OK;
+  if (h->dirRemainCount > 0 && h->dirRemain != NULL)
+    return sftpDirBuildPending(slot, h, out, maxSize, outLen);
+
+  SshSftpSlot *st = sshSftpSlots[slot];
+  uint32_t reqId;
+  size_t pos;
+  if (!sftpBeginRequest(slot, SSH_FXP_READDIR, &reqId, &pos) ||
+      !sftpPutHandleString(st->pkt, &pos, h)) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen = 0;
+  if (sftpSendReceive(slot, pos, reqId, &plen) != 0)
+    return SSH_ERR_FILE_IO;
+  if (st->pkt[4] == SSH_FXP_STATUS) {
+    uint32_t code = 0;
+    if (sftpGetStatus(slot, plen, &code) != 0) {
+      sftpFail(slot);
+      return SSH_ERR_FILE_IO;
+    }
+    if (code == 1) {
+      h->eof = 1;
+      return UNAPI_ERR_OK;
+    }
+    return sftpMapStatus(code);
+  }
+  if (st->pkt[4] != SSH_FXP_NAME) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  SshSftpReader r;
+  sftpReaderAfterId(slot, plen, &r);
+  uint32_t count = 0;
+  if (!sftpRdU32(&r, &count)) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  if (count == 0) {
+    h->eof = 1;
+    return UNAPI_ERR_OK;
+  }
+  if (r.off >= r.len) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t entriesLen = r.len - r.off;
+  if (count > entriesLen) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint8_t *buf = (uint8_t *)malloc(entriesLen);
+  if (buf == NULL) return SSH_ERR_NO_RSS;
+  memcpy(buf, r.p + r.off, entriesLen);
+  if (h->dirRemain) free(h->dirRemain);
+  h->dirRemain = buf;
+  h->dirRemainLen = entriesLen;
+  h->dirRemainOff = 0;
+  h->dirRemainCount = count;
+  return sftpDirBuildPending(slot, h, out, maxSize, outLen);
+}
+
+static byte sshSftpCloseDir(byte connNum, byte handleNum) {
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpHandle *h = sftpGetHandle(slot, handleNum, SSH_SFTP_HTYPE_DIR);
+  if (!h) return UNAPI_ERR_CONN_STATE;
+  byte result = sftpSendCloseHandle(slot, h);
+  sftpReleaseHandle(h);
+  return result;
+}
+
+static byte sshSftpMkdir(byte connNum, uint16_t mode, const char *path) {
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  if (!path || *path == '\0') return UNAPI_ERR_INV_PARAM;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpSlot *st = sshSftpSlots[slot];
+  uint16_t useMode = mode ? (uint16_t)(mode & 07777) : (uint16_t)0755;
+  uint32_t reqId;
+  size_t pos;
+  if (!sftpBeginRequest(slot, SSH_FXP_MKDIR, &reqId, &pos) ||
+      !sftpPutString(st->pkt, &pos, (const uint8_t *)path, strlen(path)) ||
+      !sftpPutModeAttrs(st->pkt, &pos, useMode)) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen = 0;
+  if (sftpSendReceive(slot, pos, reqId, &plen) != 0)
+    return SSH_ERR_FILE_IO;
+  return sftpStatusToError(slot, plen);
+}
+
+static byte sshSftpPathStatus(byte connNum, uint8_t pktType, const char *path) {
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  if (!path || *path == '\0') return UNAPI_ERR_INV_PARAM;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpSlot *st = sshSftpSlots[slot];
+  uint32_t reqId;
+  size_t pos;
+  if (!sftpBeginRequest(slot, pktType, &reqId, &pos) ||
+      !sftpPutString(st->pkt, &pos, (const uint8_t *)path, strlen(path))) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen = 0;
+  if (sftpSendReceive(slot, pos, reqId, &plen) != 0)
+    return SSH_ERR_FILE_IO;
+  return sftpStatusToError(slot, plen);
+}
+
+static byte sshSftpRename(byte connNum, const char *oldPath, const char *newPath) {
+  byte slot;
+  byte vr = sftpValidateSlot(connNum, &slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  if (!oldPath || *oldPath == '\0' || !newPath || *newPath == '\0')
+    return UNAPI_ERR_INV_PARAM;
+  vr = sshSftpEnsureInit(slot);
+  if (vr != UNAPI_ERR_OK) return vr;
+  SshSftpSlot *st = sshSftpSlots[slot];
+  uint32_t reqId;
+  size_t pos;
+  if (!sftpBeginRequest(slot, SSH_FXP_RENAME, &reqId, &pos) ||
+      !sftpPutString(st->pkt, &pos, (const uint8_t *)oldPath, strlen(oldPath)) ||
+      !sftpPutString(st->pkt, &pos, (const uint8_t *)newPath, strlen(newPath))) {
+    sftpFail(slot);
+    return SSH_ERR_FILE_IO;
+  }
+  uint32_t plen = 0;
+  if (sftpSendReceive(slot, pos, reqId, &plen) != 0)
+    return SSH_ERR_FILE_IO;
+  return sftpStatusToError(slot, plen);
+}
+
+static bool sftpPayloadFindNul(const byte *buf, unsigned int len,
+                               unsigned int start, unsigned int *nulPos) {
+  if (!buf || start >= len) return false;
+  for (unsigned int i = start; i < len; ++i) {
+    if (buf[i] == 0) {
+      if (nulPos) *nulPos = i;
+      return true;
+    }
+  }
+  return false;
+}
+
 static byte sshSetTermType(byte type) {
   if (type > TERM_XTERM) return UNAPI_ERR_INV_PARAM;
   sshTermType = type;
@@ -2933,6 +4023,18 @@ void received_data_parser () {
            case SSH_SCP_READ_DATA:
            case SSH_SCP_WRITE_DATA:
            case SSH_SCP_CLOSE:
+           case SSH_SFTP_OPEN:
+           case SSH_SFTP_READ:
+           case SSH_SFTP_WRITE:
+           case SSH_SFTP_CLOSE:
+           case SSH_SFTP_SEEK:
+           case SSH_SFTP_OPENDIR:
+           case SSH_SFTP_READDIR:
+           case SSH_SFTP_CLOSEDIR:
+           case SSH_SFTP_MKDIR:
+           case SSH_SFTP_RMDIR:
+           case SSH_SFTP_REMOVE:
+           case SSH_SFTP_RENAME:
               btState = RX_PARSER_WAIT_DATA_SIZE;
              btCmdInternalStep = 0;
              break;
@@ -3455,6 +4557,7 @@ proccesscmd:
             Serial.write(6);
             // Capability flags ENABLED:
             // 0 - PTY
+            // 1 - SFTP
             // 2 - SCP
             // 3 - RAW
             // 8 - Built-in TCP/IP
@@ -3464,7 +4567,7 @@ proccesscmd:
             // 14 - Support Key Import/Export (SSH_KEY_IMPORT, SSH_KEY_EXPORT)
             // 11 is disabled (keyboard-interactive removed)
             // 12 and 15 are always 0 (reserved)
-            Serial.write(B00001101); //flags LSB
+            Serial.write(B00001111); //flags LSB
             Serial.write(B01100111); //flags MSB (bits 8,9,10,13,14)
             Serial.write(4); //Max 4 simultaneous SSH conns
             Serial.write(4 - checkOpenConnections()); //Free SSH conns
@@ -4587,6 +5690,203 @@ proccesscmd:
             break;
           }
           byte result = sshScpClose(btCommandData[0]);
+          SendResponse(btCommand, result, 0, 0);
+        }
+        break;
+
+        case SSH_SFTP_OPEN:
+        {
+          if (uiCmdDataLen < 3) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte handle = 0;
+          uint64_t fileSize = 0;
+          uint16_t fileMode = 0;
+          byte result = sshSftpOpen(btCommandData[0], btCommandData[1],
+                                    btCommandData + 2, uiCmdDataLen - 2,
+                                    &handle, &fileSize, &fileMode);
+          if (result == UNAPI_ERR_OK) {
+            btCommandData[0] = handle;
+            sftpPutLE64(btCommandData + 1, fileSize);
+            sftpPutLE16(btCommandData + 9, fileMode);
+            SendResponse(btCommand, result, 11, btCommandData);
+          } else {
+            SendResponse(btCommand, result, 0, 0);
+          }
+        }
+        break;
+
+        case SSH_SFTP_READ:
+        {
+          if (uiCmdDataLen < 4) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte conn = btCommandData[0];
+          byte handle = btCommandData[1];
+          uint16_t maxSize = (uint16_t)btCommandData[2] | ((uint16_t)btCommandData[3] << 8);
+          uint16_t rcvLen = 0;
+          byte result = sshSftpRead(conn, handle, btCommandData, maxSize, &rcvLen);
+          if (result == UNAPI_ERR_OK)
+            SendResponse(btCommand, result, rcvLen, btCommandData);
+          else
+            SendResponse(btCommand, result, 0, 0);
+        }
+        break;
+
+        case SSH_SFTP_WRITE:
+        {
+          if (uiCmdDataLen < 2) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte conn = btCommandData[0];
+          byte handle = btCommandData[1];
+          uint16_t written = 0;
+          uint16_t dataLen = (uint16_t)(uiCmdDataLen - 2);
+          byte result = sshSftpWrite(conn, handle, btCommandData + 2, dataLen, &written);
+          if (result == UNAPI_ERR_OK) {
+            btCommandData[0] = (byte)(written & 0xFF);
+            btCommandData[1] = (byte)((written >> 8) & 0xFF);
+            SendResponse(btCommand, result, 2, btCommandData);
+          } else {
+            SendResponse(btCommand, result, 0, 0);
+          }
+        }
+        break;
+
+        case SSH_SFTP_CLOSE:
+        {
+          if (uiCmdDataLen < 2) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte result = sshSftpClose(btCommandData[0], btCommandData[1]);
+          SendResponse(btCommand, result, 0, 0);
+        }
+        break;
+
+        case SSH_SFTP_SEEK:
+        {
+          if (uiCmdDataLen < 10) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte result = sshSftpSeek(btCommandData[0], btCommandData[1], btCommandData + 2);
+          SendResponse(btCommand, result, 0, 0);
+        }
+        break;
+
+        case SSH_SFTP_OPENDIR:
+        {
+          if (uiCmdDataLen < 2) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          unsigned int pathEnd = 0;
+          if (!sftpPayloadFindNul(btCommandData, uiCmdDataLen, 1, &pathEnd)) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte handle = 0;
+          byte result = sshSftpOpenDir(btCommandData[0], (const char *)(btCommandData + 1), &handle);
+          if (result == UNAPI_ERR_OK) {
+            btCommandData[0] = handle;
+            SendResponse(btCommand, result, 1, btCommandData);
+          } else {
+            SendResponse(btCommand, result, 0, 0);
+          }
+        }
+        break;
+
+        case SSH_SFTP_READDIR:
+        {
+          if (uiCmdDataLen < 4) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte conn = btCommandData[0];
+          byte handle = btCommandData[1];
+          uint16_t maxSize = (uint16_t)btCommandData[2] | ((uint16_t)btCommandData[3] << 8);
+          uint16_t entryLen = 0;
+          byte result = sshSftpReadDir(conn, handle, btCommandData, maxSize, &entryLen);
+          if (result == UNAPI_ERR_OK) {
+            SendResponse(btCommand, result, entryLen, btCommandData);
+          } else if (result == UNAPI_ERR_BUFFER && entryLen > 0) {
+            btCommandData[0] = (byte)(entryLen & 0xFF);
+            btCommandData[1] = (byte)((entryLen >> 8) & 0xFF);
+            SendResponse(btCommand, result, 2, btCommandData);
+          } else {
+            SendResponse(btCommand, result, 0, 0);
+          }
+        }
+        break;
+
+        case SSH_SFTP_CLOSEDIR:
+        {
+          if (uiCmdDataLen < 2) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte result = sshSftpCloseDir(btCommandData[0], btCommandData[1]);
+          SendResponse(btCommand, result, 0, 0);
+        }
+        break;
+
+        case SSH_SFTP_MKDIR:
+        {
+          if (uiCmdDataLen < 4) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte conn = btCommandData[0];
+          uint16_t mode = (uint16_t)btCommandData[1] | ((uint16_t)btCommandData[2] << 8);
+          unsigned int pathEnd = 0;
+          if (!sftpPayloadFindNul(btCommandData, uiCmdDataLen, 3, &pathEnd)) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte result = sshSftpMkdir(conn, mode, (const char *)(btCommandData + 3));
+          SendResponse(btCommand, result, 0, 0);
+        }
+        break;
+
+        case SSH_SFTP_RMDIR:
+        case SSH_SFTP_REMOVE:
+        {
+          if (uiCmdDataLen < 2) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          unsigned int pathEnd = 0;
+          if (!sftpPayloadFindNul(btCommandData, uiCmdDataLen, 1, &pathEnd)) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte pktType = (btCommand == SSH_SFTP_RMDIR) ? SSH_FXP_RMDIR : SSH_FXP_REMOVE;
+          byte result = sshSftpPathStatus(btCommandData[0], pktType,
+                                          (const char *)(btCommandData + 1));
+          SendResponse(btCommand, result, 0, 0);
+        }
+        break;
+
+        case SSH_SFTP_RENAME:
+        {
+          if (uiCmdDataLen < 4) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          unsigned int oldEnd = 0, newEnd = 0;
+          if (!sftpPayloadFindNul(btCommandData, uiCmdDataLen, 1, &oldEnd) ||
+              oldEnd + 1 >= uiCmdDataLen ||
+              !sftpPayloadFindNul(btCommandData, uiCmdDataLen, oldEnd + 1, &newEnd)) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte result = sshSftpRename(btCommandData[0],
+                                      (const char *)(btCommandData + 1),
+                                      (const char *)(btCommandData + oldEnd + 1));
           SendResponse(btCommand, result, 0, 0);
         }
         break;

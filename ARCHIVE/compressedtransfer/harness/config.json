@@ -1,0 +1,173 @@
+{
+  "serial_port": "COM3",
+  "baud": 859372,
+  "flash_port": "COM6",
+  "upload_baud": 921600,
+  "safety": {
+    "abort_free_heap": 40960,
+    "abort_largest_block": 24576
+  },
+  "timing": {
+    "sample_hz": 4.0,
+    "net_settle_seconds": 2.0,
+    "idle_seconds": 10.0,
+    "connect_timeout_seconds": 30.0,
+    "tls_timeout_seconds": 60.0,
+    "htop_soak_seconds": 30.0,
+    "multi_telnet_soak_seconds": 15.0,
+    "ssh_cycle_soak_seconds": 5.0,
+    "ssh_cycles": 5,
+    "ssh_burst_timeout_seconds": 30.0,
+    "telnet_sessions": 4
+  },
+  "ssh": {
+    "host": "192.168.0.119",
+    "port": 22,
+    "username": "ducasp",
+    "password": null,
+    "auth": "publickey",
+    "key_id": 0,
+    "verify_host_key": true,
+    "term_type": 2,
+    "rows": 24,
+    "cols": 80,
+    "setup_command": "export LANG=C; export TERM=xterm\r",
+    "htop_command": "htop\r",
+    "htop_quit": "q",
+    "exit_command": "exit\r",
+    "burst_command": "seq 1 30000; echo UNAPI_$((1+2))_DONE\r"
+  },
+  "telnet": {
+    "host": "192.168.0.119",
+    "port": 23,
+    "username": "teste",
+    "password": "badpass",
+    "negotiation_hex": "fffd25fffd26fffb18fffc20fffc23fffc27fffc24fffa1800414e5349fff0fffd03fffc01fffc22fffb1ffffa1f00500019fff0fffd05fffc21fffd01fffc06fffb00",
+    "setup_command": "export LANG=C; export LANGUAGE=en; export TERM=linux; export NCURSES_GPM_TERMS=",
+    "htop_command": "htop",
+    "htop_quit_hex": "1b5b32317e",
+    "exit_command": "exit",
+    "prompt_timeout_seconds": 20.0,
+    "idle_password_wait_seconds": 0.8
+  },
+  "https": {
+    "host": "google.com",
+    "port": 443,
+    "path": "/",
+    "tls_validate": true,
+    "request_format": "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ESP32-UNAPI-Test\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+    "max_response_bytes": 32768,
+    "read_timeout_seconds": 15.0,
+    "cycles": 5
+  },
+  "http_plain": {
+    "host": "example.com",
+    "port": 80,
+    "path": "/",
+    "request_format": "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ESP32-UNAPI-Test\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+    "max_response_bytes": 16384,
+    "read_timeout_seconds": 10.0
+  },
+  "scp": {
+    "send_file": "scp_send_test.txt",
+    "remote_send_path": "/home/ducasp/unaupi_scp_send_test.txt",
+    "remote_second_path": "/home/ducasp/unaupi_scp_send_second.txt",
+    "receive_path": "/home/ducasp/telnet_in.pcap",
+    "receive_size": 5373,
+    "receive_sha256": "694df5f3edb2cd20274daa0968e019e00323e584a43a29ca0a3f4d13644d8453",
+    "missing_path": "/home/ducasp/unaupi_scp_missing_file",
+    "permission_receive_path": "/root/.bashrc",
+    "permission_send_path": "/root/unaupi_scp_permission_denied.txt",
+    "missing_send_dir_path": "/home/ducasp/unaupi_scp_missing_dir/out.txt",
+    "empty_path": "/home/ducasp/unaupi_scp_empty.txt",
+    "cycles": 3,
+    "transfer_timeout_seconds": 30.0,
+    "chunk_size": 1500
+  },
+  "sftp": {
+    "receive_path": "/home/ducasp/telnet_in.pcap",
+    "receive_size": 5373,
+    "receive_sha256": "694df5f3edb2cd20274daa0968e019e00323e584a43a29ca0a3f4d13644d8453",
+    "send_file": "sftp_send_test.txt",
+    "remote_send_path": "/home/ducasp/sftp_send_test.txt",
+    "remote_readback_path": "/home/ducasp/sftp_readback_test.txt",
+    "home_dir": "/home/ducasp",
+    "parent_dir": "/home",
+    "subdir": "/home/ducasp/TESTS",
+    "subdir_expected_name": "README.MD",
+    "above_home_dir": "/tmp",
+    "above_home_denied_path": "/home/unaupi_sftp_above_home_denied.txt",
+    "above_home_source_path": "/tmp/unaupi_sftp_above_home_source.txt",
+    "above_home_new_path": "/tmp/unaupi_sftp_above_home_new.txt",
+    "missing_path": "/home/ducasp/unaupi_sftp_missing_file",
+    "missing_dir_path": "/home/ducasp/unaupi_sftp_missing_dir",
+    "permission_receive_path": "/root/.bashrc",
+    "permission_send_path": "/root/unaupi_sftp_permission_denied.txt",
+    "permission_remove_path": "/root/.bashrc",
+    "permission_dir_path": "/home/teste",
+    "ops_file_path": "/home/ducasp/sftp_ops_test.txt",
+    "ops_file_renamed_path": "/home/ducasp/sftp_ops_test_renamed.txt",
+    "preserve_path": "/home/ducasp/unaupi_sftp_preserve_test.txt",
+    "ops_dir_path": "/home/ducasp/sftp_ops_test_dir",
+    "ops_dir_renamed_path": "/home/ducasp/sftp_ops_test_dir_renamed",
+    "ops_dir_inside_name": "inside.txt",
+    "resume_prefix": 1500,
+    "resume_send_path": "/home/ducasp/sftp_resume_send_test.txt",
+    "warmboot_send_path": "/home/ducasp/unaupi_sftp_warmboot_test.txt",
+    "chunk_size": 1500,
+    "cycles": 3,
+    "transfer_timeout_seconds": 30.0
+  },
+  "http_vendor": {
+    "urls": [
+      "http://api.file-hunter.com/index4.php?base=1BA0&type=dsk&msx=&char=a&download=0",
+      "http://api.file-hunter.com/index4.php?base=1BA0&type=dsk&msx=&char=a&download=3",
+      "http://api.file-hunter.com/index4.php?base=1BA0&type=dsk&msx=&char=a&download=7"
+    ],
+    "url_expected": [
+      {
+        "size": 737353,
+        "sha256": "7a83f3cc01ef3b0ac39ed8174dc8236243581613c3f09235868dda3f916b6b7e"
+      },
+      {
+        "size": 737356,
+        "sha256": "9a026102ed18f3edec76a24e719164442bc60493be584eb3d473ef8827216168"
+      },
+      {
+        "size": 737338,
+        "sha256": "db04795a8d506500db42f3109c628374a4ca468f95b168d5904052b5261c2c47"
+      }
+    ],
+    "text_url": "http://example.com/",
+    "https_rom_url": "https://download.file-hunter.com/Technical/Hans%20Otten/msxutils/dos2/msx-dos2_roms_disks/MSXDOS2E.ROM",
+    "https_rom_size": 368640,
+    "https_rom_sha256": "e00558f0fc420db00b5f7f72f6d38b3f53fd462da3e6169cd63120f43e4d5733",
+    "https_zip_url": "https://download.file-hunter.com/System%20ROMs/Full%20Set%20System%20ROMs%20for%20OpenMSX%20-%2010-11-2026.zip",
+    "https_zip_size": 33829377,
+    "https_zip_sha256": "ba29a0cb6cd0a28b0fa6a542ffe39000434b48da3b88f9681148c70bbbe2b54b",
+    "open_timeout_seconds": 30.0,
+    "receive_timeout_seconds": 15.0,
+    "compressed_receive_timeout_seconds": 45.0,
+    "max_download_bytes": 4194304,
+    "download_timeout_seconds": 180.0,
+    "min_download_bytes": 512,
+    "cycles_per_url": 1,
+    "max_text_bytes": 262144
+  },
+  "default_scenarios": [
+    "baseline",
+    "https_google",
+    "https_google_cycles",
+    "https_google_two",
+    "https_google_insecure",
+    "https_google_insecure_four",
+    "http_plain",
+    "telnet_htop",
+    "telnet_multi",
+    "ssh_htop",
+    "ssh_cycles",
+    "ssh_burst",
+    "exclusive_tls_ssh",
+    "tls_pressure"
+  ]
+}

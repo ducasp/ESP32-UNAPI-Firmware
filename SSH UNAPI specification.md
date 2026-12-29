@@ -50,6 +50,10 @@
 
 [4.3.4. SSH_KEY_INFO: Get key pair information](#434-ssh_key_info-get-key-pair-information)
 
+[4.3.5. SSH_KEY_MAP: Get installed key bitmap](#435-ssh_key_map-get-installed-key-bitmap)
+
+[4.3.6. SSH_KEY_DELETE: Delete a stored key pair](#436-ssh_key_delete-delete-a-stored-key-pair)
+
 [4.4. SSH PTY specific routines](#44-ssh-pty-specific-routines)
 
 [4.4.1. SSH_TERM_TYPE: Get/set the SSH terminal type](#441-ssh_term_type-getset-the-ssh-terminal-type)
@@ -196,15 +200,15 @@ on top of TCP/IP. Future SSH-specific error codes use the range 127 to 255.
 | 12   | ERR_CONN_STATE         | Invalid connection state                                                        |
 | 13   | ERR_BUFFER             | Insufficient output buffer space                                                |
 | 15   | ERR_INV_OPER           | Invalid operation                                                               |
-| 127  | SSH_ERR_NO_RSS         | Not enough memory to create a new session or allocate operation state           |
+| 127  | SSH_ERR_NO_RSS         | Not enough memory, persistent storage or free key slots to complete the operation |
 | 128  | SSH_ERR_INV_KEY        | The key used as a password has an invalid format                               |
 | 129  | SSH_ERR_PWD            | The key or password used to authenticate the session was not accepted          |
 | 130  | SSH_ERR_PTY_REQ        | An error occurred while requesting a shell for PTY                              |
 | 131  | SSH_ERR_AUTH_TRY_OTHER | The remote server denied the requested authentication mode                      |
 | 132  | SSH_ERR_UNKNOWN_HOST   | The remote server's host key could not be verified against the known hosts list |
-| 133  | SSH_ERR_NO_KEY         | No key pair has been loaded or generated                                     |
+| 133  | SSH_ERR_NO_KEY         | No key pair is stored at the selected key ID                                    |
 | 134  | SSH_ERR_KEY_INV_DATA   | The imported key data is invalid or in an unsupported format                 |
-| 135  | SSH_ERR_BUSY           | The implementation cannot accept a new SSH_OPEN because another connection is pending host key approval. Close or resolve the pending connection first. |
+| 135  | SSH_ERR_BUSY           | The implementation cannot accept the operation while a conflicting operation is in progress (for example SSH_OPEN while another connection is pending host key approval, or SSH_KEY_GEN while an import is in progress for the selected key ID). |
 | 136  | SSH_ERR_FILE_NOT_FOUND | The remote file does not exist                                                   |
 | 137  | SSH_ERR_FILE_PERM      | Access to the remote file is denied                                              |
 | 138  | SSH_ERR_FILE_IO        | Remote file transfer or SCP/SFTP protocol error                                 |
@@ -296,7 +300,7 @@ Bit 0 is LSB of register L, bit 8 is LSB of register H.
 - Bit 7: Always set to 0
 - Bit 8: Built-in TCP/IP
 - Bit 9: Connection pool shared with built-in TCP/IP
-- Bit 10: Supports Public Key Authentication (when set, SSH_KEY_GEN and SSH_KEY_INFO are mandatory)
+- Bit 10: Supports Public Key Authentication (when set, SSH_KEY_GEN, SSH_KEY_INFO, SSH_KEY_DELETE and SSH_KEY_MAP are mandatory)
 - Bit 11: Supports Keyboard-Interactive Authentication
 - Bit 12: Always set to 0
 - Bit 13: Supports host key verification
@@ -340,6 +344,7 @@ AUTH_GET_CHALLENGE, AUTH_RESPOND) or by more than one subsystem (STATE, SEND, RC
 
 - Input:
   - A = 2
+  - B = Key ID (0-127) used for public-key authentication; ignored for other authentication methods
   - HL = Address of the parameters block *(a block of at least 44 bytes is recommended)*
 
 - Output:
@@ -381,7 +386,7 @@ specified in the parameters block. The format of this block is:
   For public key (bits 0-2 = 001):
     +8 (variable):
       - 0 to X: username, zero terminated
-      - X to end: no credentials follow (the implementation uses the stored key pair)
+      - X to end: no credentials follow (the implementation uses the key pair stored at key ID B)
 
   For keyboard-interactive (bit 2 = 1):
     +8 (variable):
@@ -420,9 +425,14 @@ into the parameter block from its start, overwriting any parameters. It calculat
 hash, Base64-encodes it, removes the padding, and writes the result as a NUL-terminated
 string.
 
+When host-key verification returns SSH_ERR_UNKNOWN_HOST, the implementation retains the
+key ID supplied to SSH_OPEN for the pending connection. If the host key is accepted with
+SSH_ADD_KNOWN_HOST, authentication resumes using the key pair stored at that key ID.
+
 When public key authentication is requested (flag bit 0 = 1), the implementation
-authenticates using the key pair previously generated with SSH_KEY_GEN or imported
-with SSH_KEY_IMPORT. If no key pair is available, SSH_ERR_NO_KEY is returned.
+authenticates using the key pair stored at the key ID supplied in B. If no key pair is
+stored at that key ID, SSH_ERR_NO_KEY is returned. For password, anonymous and
+keyboard-interactive authentication, B is ignored.
 
 Only one SSH connection can exist per connection number. If the connection is opened
 successfully, the returned connection number must be used in all subsequent SSH-related
@@ -445,6 +455,7 @@ corresponding capability flag).
   - An invalid parameter was specified.
   - A reserved flag was set (bits 5-7).
   - Zero was specified as the remote IP address.
+  - A key ID greater than 127 was specified with public-key authentication.
 
 - ERR_NO_NETWORK
 
@@ -465,8 +476,7 @@ There is not enough memory on the device handling SSH connections to create a ne
 
 - SSH_ERR_NO_KEY
 
-No key pair has been loaded or generated (public key authentication requested but
-no key pair available).
+Public-key authentication was requested, but no key pair is stored at key ID B.
 
 - SSH_ERR_INV_KEY
 
@@ -818,6 +828,8 @@ from where it was suspended:
 
 1. The host key hash is added to the persistent known hosts list.
 2. Authentication proceeds using the credentials originally provided in SSH_OPEN.
+   If public-key authentication was selected, the implementation uses the key ID
+   retained from SSH_OPEN and the key pair stored at that key ID.
 3. If authentication succeeds, the SSH channel is opened.
 4. If a subsystem was requested (PTY, RAW, etc.), the subsystem setup is performed.
 
@@ -853,6 +865,11 @@ the list is full. Implementations with an unbounded list do not return it.
 
 The host key hash could not be persisted to storage (e.g., filesystem error).
 
+- SSH_ERR_NO_KEY
+
+Public-key authentication was selected by the pending SSH_OPEN, but no key pair is
+stored at the retained key ID.
+
 - SSH_ERR_PWD
 
 The key or password used to authenticate the session was not accepted.
@@ -865,28 +882,50 @@ An error occurred while requesting a shell for PTY.
 
 ### 4.3. SSH Key Management routines
 
-These routines manage the key pair used for public key authentication. The key pair is
-generated, imported, or queried independently of any SSH connection, and is stored
-persistently by the implementation. When public key authentication is requested via
-SSH_OPEN, the implementation uses the key pair managed by these routines.
+These routines manage the persistent key store used for public-key authentication.
+Key IDs range from 0 to 127. Each key ID is independent: storing, replacing,
+exporting, deleting or querying one key does not change the others. Key pairs are
+stored persistently by the implementation.
 
-If bit 10 (Public Key Authentication) is set in the SSH_GET_CAPAB capabilities flags,
-SSH_KEY_GEN and SSH_KEY_INFO are mandatory. SSH_KEY_IMPORT and SSH_KEY_EXPORT are
-optional, indicated by bit 14 (Key Import/Export).
+A valid key ID is 0 to 127. Values 128 to 255 are invalid and return ERR_INV_PARAM.
+
+The key ID range does not mean an implementation can store all 128 key pairs at the
+same time. The number of key pairs an implementation can store is implementation-
+defined and may be smaller than 128. SSH_KEY_MAP reports only populated key IDs;
+clear bits include empty and unsupported key IDs.
+
+Storing a key pair at an occupied key ID discards the previous key pair without
+warning. This applies when SSH_KEY_GEN is called and when an SSH_KEY_IMPORT starts.
+The implementation clears the key ID first, removing the old key pair before it
+generates or imports the replacement. Replacing an existing key pair does not require
+a free key slot. If generation or import fails after the old key pair was discarded,
+the key ID is left empty.
+
+While an import is in progress for a key ID, that key ID is empty. Other operations
+selecting it behave as if no key pair were stored, and SSH_KEY_GEN returns
+SSH_ERR_BUSY. Only more import chunks can finish that import. Operations on other key
+IDs are not affected.
+
+If capability bit 10 (Public Key Authentication) is set in the SSH_GET_CAPAB
+capabilities flags, SSH_KEY_GEN, SSH_KEY_INFO, SSH_KEY_DELETE and SSH_KEY_MAP are
+mandatory. SSH_KEY_IMPORT and SSH_KEY_EXPORT are optional, indicated by capability
+bit 14 (Key Import/Export).
 
 #### 4.3.1. SSH_KEY_GEN: Generate a key pair
 
 - Input:
   - A = 12
+  - B = Key ID (0-127)
 
 - Output:
   - A = Error code
 
-This routine generates a new key pair and stores it persistently by the implementation.
+This routine generates a new key pair and stores it persistently at the key ID
+supplied in B. If a key pair is already stored at that key ID, it is discarded before
+generation starts.
 
 It is up to each implementation to determine the key type (e.g., RSA, Ed25519) and
-key size that best fits its capabilities. The newly generated key pair replaces any
-previously stored key pair.
+key size that best fits its capabilities.
 
 **ERROR CODES**
 
@@ -898,9 +937,19 @@ The key pair has been generated and stored.
 
 Key generation is not implemented (capability bit 10 not set).
 
+- ERR_INV_PARAM
+
+The key ID is greater than 127.
+
 - SSH_ERR_NO_RSS
 
-There is not enough memory on the device to generate a key pair.
+There is not enough memory, persistent storage or free key slots to generate and
+store the key pair. Any key pair previously stored at the selected key ID was already
+discarded, so the key ID is left empty.
+
+- SSH_ERR_BUSY
+
+An import is in progress for the selected key ID.
 
 ---
 
@@ -908,7 +957,8 @@ There is not enough memory on the device to generate a key pair.
 
 - Input:
   - A = 13
-  - B = What to export:
+  - B = Key ID (0-127)
+  - C = What to export:
     - 0: Private key only
     - 1: Public key only
     - 2: Both (private + public, separated by a zero byte)
@@ -921,7 +971,7 @@ There is not enough memory on the device to generate a key pair.
   - H = Status flags:
     - bit 0: 1 = last block (export complete, no more data available)
 
-This routine exports the currently stored key pair (or a selected portion) to a
+This routine exports the selected portion of the key pair stored at key ID B to a
 caller-provided buffer. Because keys can be larger than the maximum data per call
 (returned by SSH_GET_CAPAB in DE), the export uses an internal cursor and supports
 chunked transfer.
@@ -930,10 +980,11 @@ The private key is exported exactly as stored internally by the implementation (
 format). The public key is exported in OpenSSH Base64 format, extracted from the
 stored private key.
 
-On the first call, the implementation initializes the internal export cursor for the
-requested B value. Subsequent calls continue from where the previous call left off.
-To export a different portion (e.g., switch from private to public), the caller must
-complete the current export first.
+On the first call, the implementation initializes the internal export cursor. All
+chunks of one export must use the same key ID in B and the same export selection in
+C. Changing either before the export completes returns ERR_INV_PARAM. To export
+another key or portion, the caller must complete the current export first. Because
+BC returns the byte count, the caller must supply B and C again on each chunk call.
 
 The implementation will use the lowest value between the maximum data size (returned
 by SSH_GET_CAPAB in DE) and the buffer length provided by the caller in HL.
@@ -950,7 +1001,7 @@ Key export is not implemented (capability bit 14 not set).
 
 - SSH_ERR_NO_KEY
 
-No key pair has been loaded or generated.
+No key pair is stored at the selected key ID.
 
 - ERR_BUFFER
 
@@ -958,7 +1009,8 @@ Insufficient output buffer space.
 
 - ERR_INV_PARAM
 
-An invalid value was specified for B.
+An invalid value was specified for B or C, or B/C changed during an incomplete
+export.
 
 ---
 
@@ -966,6 +1018,7 @@ An invalid value was specified for B.
 
 - Input:
   - A = 14
+  - B = Key ID (0-127)
   - C = Control flags:
     - bit 0: 1 = this is the last block (final chunk)
     - bits 1-7: Reserved, must be zero
@@ -975,9 +1028,14 @@ An invalid value was specified for B.
 - Output:
   - A = Error code
 
-This routine imports a private key file into the implementation in one or more chunks.
-The implementation validates the private key, extracts the public key from it, and
-stores both persistently, replacing any previously stored key pair.
+This routine imports a private key file into the key ID selected by B in one or more
+chunks. Starting an import discards any key pair already stored at that key ID. The
+implementation validates the private key, extracts the public key from it, and stores
+both persistently when the final chunk is received. All chunks of one import must use
+the same key ID in B. While the import is in progress, the key ID is treated as empty
+and only more import chunks can finish it.
+
+If validation or storage fails, the key ID is left empty.
 
 When C bit 0 is 0, the implementation accumulates the data and waits for the next chunk.
 When C bit 0 is 1, the implementation finalizes the import, validates the complete
@@ -1007,11 +1065,19 @@ The provided private key data is invalid, corrupt, or in an unsupported format.
 
 - ERR_INV_PARAM
 
-An invalid parameter was specified.
+An invalid parameter was specified, the key ID is greater than 127, or the key ID
+changed during an incomplete import. Changing the key ID discards the incomplete
+import.
 
 - ERR_BUFFER
 
 Insufficient buffer space to accumulate the key data.
+
+- SSH_ERR_NO_RSS
+
+There is not enough memory, persistent storage or free key slots to store the key
+pair. Any key pair previously stored at the selected key ID was already discarded, so
+the key ID is left empty.
 
 ---
 
@@ -1019,24 +1085,31 @@ Insufficient buffer space to accumulate the key data.
 
 - Input:
   - A = 15
+  - B = Key ID (0-127)
+  - C = Flags byte:
+    - bit 0: 1 = include the fingerprint string in the response
+    - bits 1-7: reserved, must be zero
   - DE = Address of the fingerprint buffer (must have at least 44 bytes).
-    Set to 0 if only checking key presence.
+    Set to 0 if only checking key presence (flags bit 0 clear).
 
 - Output:
   - A = Error code
   - B = Key status flags:
-    - bit 0: 1 = a key pair is currently stored
+    - bit 0: 1 = a key pair is currently stored at the selected key ID
 
-This routine returns information about the currently stored key pair.
+This routine returns information about the key pair stored at key ID B. B is
+overwritten by the output status flags.
 
-If DE = 0, the routine only checks whether a key pair is stored: ERR_OK is returned and
-bit 0 of B indicates the result.
+If DE = 0, the routine only checks whether a key pair is stored at that key ID:
+ERR_OK is returned and bit 0 of B indicates the result. A valid but empty key ID
+returns ERR_OK with bit 0 clear.
 
 If DE is not zero and a key pair is stored, the routine writes the unpadded Base64
 SHA-256 public key fingerprint as a null-terminated string to the buffer. The buffer
 must have at least 44 bytes.
 
-If DE is not zero and no key pair is stored, SSH_ERR_NO_KEY is returned.
+If DE is not zero and no key pair is stored at that key ID, SSH_ERR_NO_KEY is
+returned.
 
 **ERROR CODES**
 
@@ -1048,9 +1121,94 @@ The requested information has been returned.
 
 Key information is not implemented (capability bit 10 not set).
 
+- ERR_INV_PARAM
+
+The key ID is greater than 127, or reserved bits are set in C.
+
 - SSH_ERR_NO_KEY
 
-No key pair has been loaded or generated.
+DE is not zero and no key pair is stored at the selected key ID.
+
+---
+
+#### 4.3.5. SSH_KEY_MAP: Get installed key bitmap
+
+- Input:
+  - A = 32
+  - HL = Address of a 16-byte output buffer
+
+- Output:
+  - A = Error code
+
+This routine writes a 16-byte bitmap of installed key pairs to the buffer at HL.
+All 16 bytes are written. B is not used.
+
+Each bit maps to one key ID. Byte 0 bit 0 is key ID 0, byte 0 bit 7 is key ID 7,
+byte 1 bit 0 is key ID 8, and so on up to byte 15 bit 7 for key ID 127. Within each
+byte, the least significant bit is the lower key ID and the most significant bit is
+the higher key ID.
+
+A set bit means a key pair is stored at that key ID. A clear bit means no key pair
+is stored at that key ID.
+
+**ERROR CODES**
+
+- ERR_OK
+
+The key bitmap has been written.
+
+- ERR_NOT_IMP
+
+Public key authentication is not supported (capability bit 10 not set).
+
+---
+
+#### 4.3.6. SSH_KEY_DELETE: Delete a stored key pair
+
+- Input:
+  - A = 33
+  - B = Key ID (0-127)
+
+- Output:
+  - A = Error code
+
+This routine removes the key pair stored at key ID B from persistent storage. After
+success, the corresponding bit in SSH_KEY_MAP is clear and operations selecting
+that key ID return SSH_ERR_NO_KEY.
+
+SSH connections that have already authenticated are not affected. If key ID B was
+retained by a connection waiting for host-key approval, SSH_ADD_KNOWN_HOST returns
+SSH_ERR_NO_KEY when it tries to resume authentication.
+
+Deleting a stored key also discards any incomplete export state for that key ID. An
+incomplete import has already cleared its key ID, so deleting that ID returns
+SSH_ERR_NO_KEY and leaves the import in progress.
+
+If no key pair is stored at key ID B, SSH_ERR_NO_KEY is returned and the key store
+is unchanged.
+
+**ERROR CODES**
+
+- ERR_OK
+
+The key pair has been removed.
+
+- ERR_NOT_IMP
+
+Public key authentication is not supported (capability bit 10 not set).
+
+- ERR_INV_PARAM
+
+The key ID is greater than 127.
+
+- SSH_ERR_NO_KEY
+
+No key pair is stored at the selected key ID.
+
+- SSH_ERR_NO_RSS
+
+There is not enough memory or persistent storage to update the key store. The key
+pair remains stored.
 
 ---
 
@@ -2473,10 +2631,6 @@ flowchart TD
 
 ## 5. Change log
 
-This section lists the changes introduced in each version of the specification.
-
 ### Version 1.0
 
-- First version
-- Added SCP file transfer routines and usage flowcharts.
-- Added SFTP file, directory, seek and namespace routines and usage examples.
+First Release of SSH UNAPI specification

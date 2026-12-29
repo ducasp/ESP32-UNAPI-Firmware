@@ -203,7 +203,9 @@ enum SshUnapiFunctions {
   SSH_SFTP_MKDIR = 156,
   SSH_SFTP_RMDIR = 157,
   SSH_SFTP_REMOVE = 158,
-  SSH_SFTP_RENAME = 159
+  SSH_SFTP_RENAME = 159,
+  SSH_KEY_MAP = 160,
+  SSH_KEY_DELETE = 161
 };
 
 enum TcpipUnapiGetCapabParam1
@@ -286,8 +288,9 @@ enum SshSubsystems {
 
 #define SSH_KNOWN_HOST_HASH_SIZE 32
 #define SSH_KNOWN_HOSTS_FILE "/ssh_known_hosts"
-#define SSH_KEY_PRIV_FILE "/ssh_key_priv.pem"
-#define SSH_KEY_PUB_FILE "/ssh_key_pub.pem"
+#define SSH_KEY_MAP_FILE "/ssh_keys.map"
+#define SSH_KEY_MAP_SIZE 16
+#define SSH_KEY_MAX_ID 127
 #define SSH_KEY_FINGERPRINT_BUF 44
 #define SSH_KEY_IMPORT_BUF_MAX 8192
 #define SSH_CRED_USER_MAX 128

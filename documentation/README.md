@@ -92,22 +92,24 @@ Copyright (c) 2019 - 2026 Oduvaldo Pavan Junior ( ducasp@ gmail.com ) All rights
         13. [SSH_KEY_EXPORT](#cusshkeyexport)
         14. [SSH_KEY_IMPORT](#cusshkeyimport)
         15. [SSH_KEY_INFO](#cusshkeyinfo)
-        16. [SSH_SCP_OPEN](#cusshscpopen)
-        17. [SSH_SCP_READ](#cusshscpread)
-        18. [SSH_SCP_WRITE](#cusshscpwrite)
-        19. [SSH_SCP_CLOSE](#cusshscpclose)
-        20. [SSH_SFTP_OPEN](#cusshsftpopen)
-        21. [SSH_SFTP_READ](#cusshsftpread)
-        22. [SSH_SFTP_WRITE](#cusshsftpwrite)
-        23. [SSH_SFTP_CLOSE](#cusshsftpclose)
-        24. [SSH_SFTP_SEEK](#cusshsftpseek)
-        25. [SSH_SFTP_OPENDIR](#cusshsftpopendir)
-        26. [SSH_SFTP_READDIR](#cusshsftpreaddir)
-        27. [SSH_SFTP_CLOSEDIR](#cusshsftpclosedir)
-        28. [SSH_SFTP_MKDIR](#cusshsftpmkdir)
-        29. [SSH_SFTP_RMDIR](#cusshsftprmdir)
-        30. [SSH_SFTP_REMOVE](#cusshsftpremove)
-        31. [SSH_SFTP_RENAME](#cusshsftprename)
+        16. [SSH_KEY_MAP](#cusshkeymap)
+        17. [SSH_KEY_DELETE](#cusshkeydelete)
+        18. [SSH_SCP_OPEN](#cusshscpopen)
+        19. [SSH_SCP_READ](#cusshscpread)
+        20. [SSH_SCP_WRITE](#cusshscpwrite)
+        21. [SSH_SCP_CLOSE](#cusshscpclose)
+        22. [SSH_SFTP_OPEN](#cusshsftpopen)
+        23. [SSH_SFTP_READ](#cusshsftpread)
+        24. [SSH_SFTP_WRITE](#cusshsftpwrite)
+        25. [SSH_SFTP_CLOSE](#cusshsftpclose)
+        26. [SSH_SFTP_SEEK](#cusshsftpseek)
+        27. [SSH_SFTP_OPENDIR](#cusshsftpopendir)
+        28. [SSH_SFTP_READDIR](#cusshsftpreaddir)
+        29. [SSH_SFTP_CLOSEDIR](#cusshsftpclosedir)
+        30. [SSH_SFTP_MKDIR](#cusshsftpmkdir)
+        31. [SSH_SFTP_RMDIR](#cusshsftprmdir)
+        32. [SSH_SFTP_REMOVE](#cusshsftpremove)
+        33. [SSH_SFTP_RENAME](#cusshsftprename)
      4. [Vendor Commands](#uvendorcommands)
         1. [UDP_STATEX](#cuudpstatex)
         2. [TELEMETRY](#cutelemetry)
@@ -193,7 +195,7 @@ This firmware uses ESP32 Arduino IDE EEPROM functionality, that uses part of the
 | 9                  | Nagle Algorithm: tells whether Nagle Algorithm is off (0) or on (1).                                                                                                                                                                                                                                                                                                                                                                                                                       | 0                                |
 | 10                 | Always On: tells whether Wi-Fi radio is always on (1) or if it will be automatically disabled after a given period (0).                                                                                                                                                                                                                                                                                                                                                                    | 0                                |
 | 11                 | Unused (compiler padding)                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | ?                                |
-| 12-15              | Radio Off Timer: 32 bits unsigned integer containing the time in seconds that need to elapse with the device idle and without open connections before turning off the Wi-Fi radio automatically. Only taken into consideration if Always On is set to 0.                                                                                                                                                                                                                                   | 120                              |
+| 12-15              | Radio Off Timer: 32 bits unsigned integer containing the time in seconds that need to elapse with the device idle and without open connections before turning off the Wi-Fi radio automatically. Only taken into consideration if Always On is set to 0; a value of 0 means Always On.                                                                                                                                                                                                                                   | 120                              |
 | 16                 | Auto Clock: this is a byte that the ROM version of the driver uses to determine a few of its behavior. Current possible values are: (0) Normal Operation but do not set clock automatically, (1) Will wait up to 10s for SNTP server response during computer boot and if a response is received will to update the system time and date with SNTP information, (2) Same as 1 but will turn off the Wi-Fi radio as soon as clock is set and (3) Will disable Wi-Fi radio and UNAPI Driver. | 0                                |
 | 17-19              | Unused (compiler padding)                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | ?                                |
 | 20-23              | GMT Setting: 32 bits integer that allows to add a GMT offset from -12 to +12 hours to the time and date response from the SNTP server. Only full hour adjustment is supported.                                                                                                                                                                                                                                                                                                             | -3 (Brazil - Brasilia time zone) |
@@ -716,7 +718,7 @@ The firmware file parameters, as follow:
 
 | Position | Function     | Value                                                                                                                                                                                                    |
 |:--------:| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0 - 1    | New Time-Out | Time-out in second, expressed in a 16 bits unsigned integer, LSB at position 0 and MSB at position 1. If lower than 30, firmware will use 30 seconds. If higher than 600, firmware will use 600 seconds. |
+| 0 - 1    | New Time-Out | Time-out in seconds, expressed as a 16 bits unsigned integer, MSB at position 0 and LSB at position 1. A value of 0 means Always On (disables automatic radio-off) and is stored as 0. Values 1 to 29 are clamped to 30 seconds; values 30 to 600 are used as-is; values above 600 are clamped to 600 seconds. |
 
 *Command Structure:*
 
@@ -753,7 +755,7 @@ This command will retrieve the current Nagle and Radio Time-Out settings.
 | 1 - 2    | Response Size  | 16 bits value (MSB LSB) indicating the size of the response |
 | 3-X      | Nagle Setting  | "ON" or "OFF"                                               |
 | X+1      | Separator      | ':'                                                         |
-| X+2 - Y  | Radio Time-Out | Radio Time-Out as a string, i.e.: "30" or "150"             |
+| X+2 - Y  | Radio Time-Out | Radio Time-Out as a string, i.e.: "0" (Always On), "30" or "150" |
 
 #### <a name="cgetaclkset"></a> Get Auto Clock Settings
 
@@ -954,15 +956,21 @@ Free-form text lines are written directly to the serial port. The output consist
 ```
 Free_Heap: <bytes> | Max_Block: <bytes>
 FFAT - Free space: <bytes> Total FFAspace:<bytes>
+WiFi: <name> (<status>) | On: <0|1> | IP: <a.b.c.d> | GW: <a.b.c.d> | DNS1: <a.b.c.d> | DNS2: <a.b.c.d>
+Uptime: <seconds> s | DNS failures: <n> | DNS timeouts: <n> | WiFi recoveries: <n>
+Last DNS error: <lwIP error> after <milliseconds> ms
 FILE: <filename>    SIZE: <bytes>
 ...
 ```
 
 Where:
 - `Free_Heap`: Total free heap memory available for 8-bit allocations (in bytes)
-- `Max_Block`: Largest contiguous free heap block (in bytes) — higher is better for avoiding allocation failures
+- `Max_Block`: Largest contiguous free heap block (in bytes) - higher is better for avoiding allocation failures
 - `FFAT - Free space`: Free space on the FFAT filesystem (in bytes)
 - `Total FFAspace`: Total capacity of the FFAT filesystem (in bytes)
+- `WiFi`: Wi-Fi status name and numeric `wl_status_t` value, radio-on flag, local IP, gateway, DNS1 and DNS2
+- `Uptime`: Seconds since boot, DNS failure/timeout counters and the number of Wi-Fi recovery reconnects attempted
+- `Last DNS error`: Last failed lookup return value and worst attempt duration in milliseconds
 - `FILE` entries: Each file on the root of the filesystem, listed with its name and size in bytes
 
 ### <a name="ucommands"></a> TCP/IP UNAPI Commands
@@ -1126,7 +1134,7 @@ Host name or IP address to be resolved:
 | Position | Function            | Value                                                       |
 |:--------:| ------------------- | ----------------------------------------------------------- |
 | 0        | CMD_BYTE            | 6                                                           |
-| 1        | Error Code          | 0 - Ok<br/>8 - Could not resolve into an IP address         |
+| 1        | Error Code          | 0 - Ok<br/>2 - Not connected to the network or no valid IP address<br/>7 - No DNS server configured<br/>8 - Could not resolve into an IP address         |
 | 2 - 3    | Response Size       | 16 bits value (MSB LSB) indicating the size of the response |
 |          |                     | This part of response only exists if error code is 0        |
 | 4 - 7    | Resolved IP Address | IP Address                                                  |
@@ -1156,10 +1164,12 @@ Host name or IP address to be resolved:
 | Position | Function            | Value                                                                                                                                                                               |
 |:--------:| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE            | 206                                                                                                                                                                                 |
-| 1        | Error Code          | 0 - Ok<br/>4 - Invalid parameter: invalid flag value, not enough input data<br/>6 - Flag indicated it was an IP address, but it wasn't<br/>8 - Could not resolve into an IP address |
+| 1        | Error Code          | 0 - Ok<br/>2 - Not connected to the network or no valid IP address<br/>4 - Invalid parameter: invalid flag value, not enough input data<br/>6 - Flag indicated it was an IP address, but it wasn't<br/>7 - No DNS server configured<br/>8 - Could not resolve into an IP address |
 | 2 - 3    | Response Size       | 16 bits value (MSB LSB) indicating the size of the response                                                                                                                         |
 |          |                     | This part of response only exists if error code is 0                                                                                                                                |
 | 4 - 7    | Resolved IP Address | IP Address                                                                                                                                                                          |
+
+**ESP32 implementation note:** Both DNS commands share the same resolution path. They return error 2 when Wi-Fi is disconnected or has no valid IP address, and error 7 when the configured DNS server list is empty. If a lookup fails, the firmware retries it once after a short delay. A background watchdog periodically reconnects Wi-Fi when the link or IP is lost while the radio is enabled, when the DNS server list is empty, or after a DNS lookup timeout while the link still looks healthy (rate-limited, and only when no connections are open). It also re-applies manually configured DNS servers if DHCP changed them.
 
 #### <a name="cudnss"></a> TCPIP_DNS_S
 
@@ -1686,11 +1696,11 @@ Capability flags:
 - Bit 3: RAW subsystem
 - Bit 8: Built-in TCP/IP
 - Bit 9: Connection pool shared with built-in TCP/IP
-- Bit 10: Public key authentication
+- Bit 10: Public key authentication (SSH_KEY_GEN, SSH_KEY_INFO, SSH_KEY_DELETE, SSH_KEY_MAP)
 - Bit 11: Always 0 (keyboard-interactive removed from this implementation)
 - Bit 12: Always 0 (reserved)
 - Bit 13: Host key verification
-- Bit 14: Key import/export
+- Bit 14: Key import/export (SSH_KEY_IMPORT, SSH_KEY_EXPORT)
 - Bit 15: Always 0 (reserved)
 
 #### <a name="cusshopen"></a> SSH_OPEN
@@ -1701,12 +1711,15 @@ This command will open a new SSH client connection and authenticate to the remot
 
 | Position | Function             | Value                                                       |
 |:--------:| -------------------- | ----------------------------------------------------------- |
-| 0 - 3    | Remote IP Address    | IP Address                                                  |
-| 4 - 5    | Remote Port          | 16 bits value (LSB MSB)                                     |
-| 6        | Subsystem            | 1 byte value (subsystem)                                    |
-| 7        | Flags                | 1 byte value                                                |
-| 8 - X    | Username             | Zero terminated string                                      |
-| X+1 - Y  | Authentication Data  | For password auth: zero terminated password.<br/>For public key auth: no data follows (implementation uses stored key pair). |
+| 0        | Key ID               | 1 byte value (0-127) used for public key authentication; ignored for other authentication methods |
+| 1 - 4    | Remote IP Address    | IP Address                                                  |
+| 5 - 6    | Remote Port          | 16 bits value (LSB MSB)                                     |
+| 7        | Subsystem            | 1 byte value (subsystem)                                    |
+| 8        | Flags                | 1 byte value                                                |
+| 9 - X    | Username             | Zero terminated string                                      |
+| X+1 - Y  | Authentication Data  | For password auth: zero terminated password.<br/>For public key auth: no data follows (implementation uses the key pair stored at the selected Key ID). |
+
+Public key authentication (flags bit 0) uses the key pair stored at Key ID 0-127. If no key pair is stored at that ID, error 133 is returned. When host-key verification returns error 132, the pending connection retains the Key ID supplied to `SSH_OPEN`; `SSH_ADD_KNOWN_HOST` resumes authentication using the key pair stored at that ID, or returns error 133 if it was deleted.
 
 Subsystem values:
 
@@ -1743,7 +1756,7 @@ Flags byte:
 | Position | Function          | Value                                                                                                                                                                                                                                                                                 |
 |:--------:| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE          | 82                                                                                                                                                                                                                                                                                    |
-| 1        | Error Code        | 0 - Ok<br/>1 - Not implemented (SSH client not supported)<br/>2 - Not connected to the network<br/>4 - Invalid parameters: not enough input data or invalid values<br/>9 - No free connections available, close one and try again<br/>11 - Connection could not be established<br/>127 - Not enough memory to create a new session<br/>128 - The key used as password is invalid format<br/>129 - The key or password used to authenticate session was not accepted<br/>130 - An error occurred while requesting a shell for PTY<br/>132 - Remote server's host key is unknown (host key verification enabled, see response data for fingerprint)<br/>133 - No key pair has been loaded or generated (public key auth requested)<br/>135 - Another connection is pending host key approval, close or approve the pending connection first |
+| 1        | Error Code        | 0 - Ok<br/>1 - Not implemented (SSH client not supported)<br/>2 - Not connected to the network<br/>4 - Invalid parameters: not enough input data or invalid values<br/>9 - No free connections available, close one and try again<br/>11 - Connection could not be established<br/>127 - Not enough memory to create a new session or load the selected key<br/>128 - The key used as password is invalid format<br/>129 - The key or password used to authenticate session was not accepted<br/>130 - An error occurred while requesting a shell for PTY<br/>132 - Remote server's host key is unknown (host key verification enabled, see response data for fingerprint)<br/>133 - No key pair is stored at the selected Key ID (public key auth requested)<br/>135 - Another connection is pending host key approval, close or approve the pending connection first |
 | 2 - 3    | Response Size     | 16 bits value (MSB LSB) indicating the size of the response                                                                                                                                                                                                                          |
 |          |                   | This part of response only exists if error code is 0 or 132                                                                                                                                                                                                                          |
 | 4        | Connection Number | 1 byte value (only present if error code is 0 or 132)                                                                                                                                                                                                                                |
@@ -1987,7 +2000,7 @@ Default window size (when not explicitly set) is 24 rows × 40 columns.
 
 #### <a name="cusshaddknownhost"></a> SSH_ADD_KNOWN_HOST
 
-This command accepts the remote server's host key that was found unknown during a prior SSH_OPEN call with flag bit 4 set, persists the host key to the known hosts list, and resumes the connection (authentication, channel open, and subsystem setup).
+This command accepts the remote server's host key that was found unknown during a prior SSH_OPEN call with flag bit 4 set, persists the host key to the known hosts list, and resumes the connection (authentication, channel open, and subsystem setup). For public key authentication, the connection retains the Key ID supplied to SSH_OPEN and resumes with the key pair stored at that ID; if that key pair was deleted, error 133 is returned.
 
 *Input Parameters:*
 
@@ -2008,39 +2021,48 @@ This command accepts the remote server's host key that was found unknown during 
 | Position | Function      | Value                                                                                                                                                                 |
 |:--------:| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE      | 8B                                                                                                                                                                    |
-| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>3 - Host key could not be persisted<br/>4 - Invalid parameters<br/>9 - No free connections<br/>11 - Connection number is not open or is not in HostUnknown state<br/>128 - Invalid key format<br/>129 - Authentication failed<br/>130 - PTY request error |
+| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>3 - Host key could not be persisted<br/>4 - Invalid parameters<br/>9 - No free connections<br/>11 - Connection number is not open or is not in HostUnknown state<br/>127 - Not enough memory to load the selected key<br/>128 - Invalid key format<br/>129 - Authentication failed<br/>130 - PTY request error<br/>133 - No key pair is stored at the retained Key ID |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB) indicating the size of the response: always 0x0000                                                                                            |
 
 #### <a name="cusshkeygen"></a> SSH_KEY_GEN
 
-This command generates a new ECDSA P-256 key pair and stores it persistently on the device.
+Generates a new ECDSA P-256 key pair and stores it at the selected Key ID. If a key pair already exists there, it is discarded before generation begins. If generation or storage fails afterwards, the key ID is left empty. If an import is in progress for the same Key ID, generation returns error 135.
 
-*Input Parameters:* none
+*Input Parameters:*
+
+| Position | Function | Value |
+|:--------:| -------- | ----- |
+| 0        | Key ID   | 1 byte value (0-127) |
 
 *Command Structure:*
 
-| Position | Function          | Value |
-|:--------:| ----------------- | ----- |
-| 0        | CMD_BYTE          | 8C    |
-| 1 - 2    | INPUT_PARAMS_SIZE | 0x0000 |
+| Position | Function          | Value                               |
+|:--------:| ----------------- | ----------------------------------- |
+| 0        | CMD_BYTE          | 8C                                  |
+| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB)             |
+| 3        | INPUT_PARAMS      | Key ID (1 byte)                     |
 
 *Response Structure:*
 
-| Position | Function      | Value                                                                                                                |
-|:--------:| ------------- | -------------------------------------------------------------------------------------------------------------------- |
-| 0        | CMD_BYTE      | 8C                                                                                                                   |
-| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>127 - Not enough memory to generate key pair                                      |
+| Position | Function      | Value |
+|:--------:| ------------- | ----- |
+| 0        | CMD_BYTE      | 8C |
+| 1        | Error Code    | 0 - Ok<br/>4 - Invalid parameters: missing/extra input data or Key ID greater than 127<br/>127 - Not enough memory or persistent storage to generate or store the key pair; any previous key pair at that ID was already discarded<br/>135 - An import is in progress for the selected Key ID |
+| 2 - 3    | Response Size | 16 bits value (MSB LSB): always 0x0000 |
 
 #### <a name="cusshkeyexport"></a> SSH_KEY_EXPORT
 
-This command exports the current key pair (or a selected portion). The private key is exported exactly as stored (PEM format). The public key is exported in OpenSSH Base64 format. Because the key data may exceed the maximum data per call, the export is chunked — call repeatedly until the last block flag (H bit 0) is 1.
+Exports the selected portion of the key pair stored at the selected Key ID. The private key is exported as stored (PEM text). The public key is exported in OpenSSH format (`<key type> <base64>`). The data may exceed the maximum data per call, so export is chunked: call repeatedly with the same Key ID and selection until the last block flag (H bit 0) is 1.
 
 *Input Parameters:*
 
 | Position | Function                | Value                                                                                 |
 |:--------:| ----------------------- | ------------------------------------------------------------------------------------- |
-| 0        | B (what to export)      | 0 = Private key only<br/>1 = Public key only<br/>2 = Both (private + null + public)   |
-| 1 - 2    | HL (max data per chunk) | 16 bits value (LSB MSB). Clamped to device maximum (2048).                            |
+| 0        | Key ID                  | 1 byte value (0-127)                                                                  |
+| 1        | What to export          | 0 = Private key only<br/>1 = Public key only<br/>2 = Both (private + null + public)   |
+| 2 - 3    | HL (max data per chunk) | 16 bits value (LSB MSB). Clamped to 2045 bytes.                                       |
+
+All chunks of one export must use the same Key ID and What values. Changing either before the export completes returns error 4 and discards the incomplete export.
 
 *Command Structure:*
 
@@ -2048,26 +2070,26 @@ This command exports the current key pair (or a selected portion). The private k
 |:--------:| ----------------- | ------------------------------------------------------------------- |
 | 0        | CMD_BYTE          | 8D                                                                  |
 | 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB)                                             |
-| 3 - 5    | INPUT_PARAMS      | B (1 byte) + HL (2 bytes LSB MSB)                                   |
+| 3 - 6    | INPUT_PARAMS      | Key ID (1 byte) + What (1 byte) + HL (2 bytes LSB MSB)              |
 
 *Response Structure (error = 0):*
 
 | Position | Function                      | Value                                                              |
 |:--------:| ----------------------------- | ------------------------------------------------------------------ |
 | 0        | CMD_BYTE                      | 8D                                                                 |
-| 1        | Error Code                    | 0 - Ok<br/>4 - Invalid parameters<br/>127 - Not enough memory<br/>133 - No key pair loaded |
+| 1        | Error Code                    | 0 - Ok<br/>4 - Invalid parameters: Key ID above 127, invalid selector, zero chunk size, missing/extra input data, or Key ID/selector changed during an incomplete export<br/>127 - Not enough memory<br/>133 - No key pair stored at the selected Key ID |
 | 2 - 3    | Response Size                 | 16 bits value (MSB LSB)                                            |
 | 4 - 5    | BC (bytes written this chunk) | 16 bits value (LSB MSB)                                            |
 | 6        | H flags                       | bit 0: 1 = last block, export complete                             |
 | 7 - X    | Key data                      | Chunk of key data                                                  |
 
-For B=2 (both), the data consists of: private key PEM text, a null byte separator, then public key OpenSSH Base64 text, null terminated.
+For What=2 (both), the data consists of the private key PEM text, a zero byte separator, then the public key OpenSSH line.
 
 #### <a name="cusshkeyimport"></a> SSH_KEY_IMPORT
 
-This command imports a private key file into the device. The implementation validates the private key, extracts the public key from it, and stores both persistently.
+Imports a private key file into the selected Key ID. Starting an import discards any key pair already stored at that ID. The implementation validates the private key, extracts the public key from it, and stores both persistently. If validation or storage fails, the key ID is left empty.
 
-Since the private key file may exceed the maximum data per call, it is sent in one or more chunks. When the last block flag (C bit 0) is 0, the implementation accumulates the data and waits for the next chunk. When C bit 0 is 1, the implementation finalizes the import: it validates the complete private key and stores the key pair, replacing any previously stored key.
+Since the private key file may exceed the maximum data per call, it is sent in one or more chunks. When flags bit 0 is 0, the implementation accumulates the data and waits for the next chunk. When flags bit 0 is 1, the implementation finalizes the import: it validates the complete private key and stores the key pair. All chunks of one import must use the same Key ID; changing the Key ID discards the incomplete import and returns error 4. While an import is in progress, that Key ID is empty on the key map and only more import chunks can finish it.
 
 The input data is the raw content of a private key file in a format supported by the implementation, for example PEM format (such as "BEGIN EC PRIVATE KEY", "BEGIN RSA PRIVATE KEY", or "BEGIN OPENSSH PRIVATE KEY"). It is up to each implementation to document what key types, formats, and sizes it accepts.
 
@@ -2075,9 +2097,10 @@ The input data is the raw content of a private key file in a format supported by
 
 | Position | Function                      | Value                                                                                 |
 |:--------:| ----------------------------- | ------------------------------------------------------------------------------------- |
-| 0        | C flags                       | bit 0: 1 = last block (final chunk)<br/>bits 1-7: reserved, must be zero             |
-| 1 - 2    | HL (data length of this chunk)| 16 bits value (LSB MSB). Clamped to device maximum (2048).                            |
-| 3 - X    | Private key file data         | Content of a private key file in a supported format (e.g. PEM text).                  |
+| 0        | Key ID                        | 1 byte value (0-127)                                                                  |
+| 1        | C flags                       | bit 0: 1 = last block (final chunk)<br/>bits 1-7: reserved, must be zero              |
+| 2 - 3    | HL (data length of this chunk)| 16 bits value (LSB MSB). Must be 2048 bytes or less and must match the data length exactly. |
+| 4 - X    | Private key file data         | Content of a private key file in a supported format (e.g. PEM text).                  |
 
 *Command Structure:*
 
@@ -2085,26 +2108,26 @@ The input data is the raw content of a private key file in a format supported by
 |:--------:| ----------------- | ------------------------------------------------------------------- |
 | 0        | CMD_BYTE          | 8E                                                                  |
 | 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB)                                             |
-| 3 - X    | INPUT_PARAMS      | C flags (1 byte) + HL data length (2 bytes LSB MSB) + private key data |
+| 3 - X    | INPUT_PARAMS      | Key ID (1 byte) + flags (1 byte) + HL (2 bytes LSB MSB) + private key data |
 
 *Response Structure:*
 
 | Position | Function      | Value                                                                                                                |
 |:--------:| ------------- | -------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE      | 8E                                                                                                                   |
-| 1        | Error Code    | 0 - Ok<br/>1 - Not implemented<br/>4 - Invalid parameters<br/>13 - Insufficient buffer to accumulate key data<br/>134 - Key data is invalid, corrupt, or in an unsupported format |
+| 1        | Error Code    | 0 - Ok<br/>4 - Invalid parameters: Key ID above 127, reserved flags, declared length above 2048, missing/extra input data, or Key ID changed during an incomplete import<br/>13 - Insufficient buffer to accumulate key data<br/>127 - Not enough memory or persistent storage; any previous key pair at that ID was already discarded<br/>134 - Key data is invalid, corrupt, or in an unsupported format |
 | 2 - 3    | Response Size | 16 bits value (MSB LSB): always 0x0000                                                                               |
 
 #### <a name="cusshkeyinfo"></a> SSH_KEY_INFO
 
-This command returns information about the currently stored key pair, and optionally the public key fingerprint. The fingerprint is an unpadded Base64 encoded SHA-256 hash of the public key (identical format to the host key fingerprint returned by SSH_OPEN with flag bit 4 set).
+Returns information about the key pair stored at the selected Key ID, and optionally its public key fingerprint. The fingerprint is an unpadded Base64 encoded SHA-256 hash of the public key (identical format to the host key fingerprint returned by SSH_OPEN with flag bit 4 set).
 
 *Input Parameters:*
 
 | Position | Function           | Value                                                                                 |
 |:--------:| ------------------ | ------------------------------------------------------------------------------------- |
-| 0        | Flags              | bit 0: 1 = include fingerprint string in response (caller provided buffer for it)     |
-|          |                    | bits 1-7: reserved, must be zero                                                      |
+| 0        | Key ID             | 1 byte value (0-127)                                                                  |
+| 1        | Flags              | bit 0: 1 = include fingerprint string in response<br/>bits 1-7: reserved, must be zero |
 
 *Command Structure:*
 
@@ -2112,26 +2135,77 @@ This command returns information about the currently stored key pair, and option
 |:--------:| ----------------- | ------------------------------------------------------------------- |
 | 0        | CMD_BYTE          | 8F                                                                  |
 | 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB)                                             |
-| 3        | INPUT_PARAMS      | Flags byte                                                          |
+| 3 - 4    | INPUT_PARAMS      | Key ID (1 byte) + flags (1 byte)                                    |
 
 *Response Structure (error = 0, query only):*
 
 | Position | Function      | Value                                                                                                                |
 |:--------:| ------------- | -------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE      | 8F                                                                                                                   |
-| 1        | Error Code    | 0 - Ok                                                                                                               |
+| 1        | Error Code    | 0 - Ok<br/>4 - Invalid parameters: Key ID above 127, reserved flags, or missing/extra input data                      |
 | 2 - 3    | Response Size | 0x0001                                                                                                               |
 | 4        | B flags       | bit 0: 1 = key pair is currently stored                                                                              |
 
-*Response Structure (error = 0, with fingerprint):*
+*Response Structure (error = 0, with fingerprint, key present):*
 
 | Position | Function      | Value                                                                                                                |
 |:--------:| ------------- | -------------------------------------------------------------------------------------------------------------------- |
 | 0        | CMD_BYTE      | 8F                                                                                                                   |
 | 1        | Error Code    | 0 - Ok                                                                                                               |
-| 2 - 3    | Response Size | variable                                                                                                             |
+| 2 - 3    | Response Size | 45 (0x002D)                                                                                                          |
 | 4        | B flags       | bit 0: 1 = key pair is currently stored                                                                              |
-| 5 - X    | Fingerprint   | Unpadded Base64 SHA-256 public key fingerprint, null-terminated string                                                |
+| 5 - 47   | Fingerprint   | 43 unpadded Base64 SHA-256 fingerprint characters                                                                    |
+| 48       | Terminator    | 0x00                                                                                                                  |
+
+If the fingerprint is requested (flags bit 0 set) and no key pair is stored at the selected Key ID, error 133 is returned with an empty response.
+
+#### <a name="cusshkeymap"></a> SSH_KEY_MAP
+
+Returns a 16-byte bitmap of the installed key pairs. Input parameters must be empty.
+
+*Command Structure:*
+
+| Position | Function          | Value                                                               |
+|:--------:| ----------------- | ------------------------------------------------------------------- |
+| 0        | CMD_BYTE          | A0                                                                  |
+| 1 - 2    | INPUT_PARAMS_SIZE | 0x0000                                                              |
+
+*Response Structure:*
+
+| Position | Function      | Value                                                                                          |
+|:--------:| ------------- | ---------------------------------------------------------------------------------------------- |
+| 0        | CMD_BYTE      | A0                                                                                             |
+| 1        | Error Code    | 0 - Ok<br/>4 - Invalid parameters: non-empty input data                                        |
+| 2 - 3    | Response Size | 16 (0x0010)                                                                                    |
+| 4 - 19   | Key bitmap    | 16 bytes. Byte 0 bit 0 = Key ID 0, byte 0 bit 7 = Key ID 7, up to byte 15 bit 7 = Key ID 127. Within each byte the least significant bit is the lower ID. A set bit means a key pair is stored at that Key ID. |
+
+#### <a name="cusshkeydelete"></a> SSH_KEY_DELETE
+
+Deletes the key pair stored at the selected Key ID from persistent storage. After success, the corresponding `SSH_KEY_MAP` bit is clear and operations selecting that Key ID return error 133. Already-authenticated SSH connections are not affected. If the Key ID is retained by a pending host-key approval, `SSH_ADD_KNOWN_HOST` returns error 133 when it tries to resume. An incomplete export for the deleted Key ID is discarded. An incomplete import has already cleared its Key ID, so deleting that ID returns error 133 and leaves the import in progress.
+
+*Input Parameters:*
+
+| Position | Function | Value |
+|:--------:| -------- | ----- |
+| 0        | Key ID   | 1 byte value (0-127) |
+
+*Command Structure:*
+
+| Position | Function          | Value                               |
+|:--------:| ----------------- | ----------------------------------- |
+| 0        | CMD_BYTE          | A1                                  |
+| 1 - 2    | INPUT_PARAMS_SIZE | 16 bits value (MSB LSB)             |
+| 3        | INPUT_PARAMS      | Key ID (1 byte)                     |
+
+*Response Structure:*
+
+| Position | Function      | Value                                                                                                                |
+|:--------:| ------------- | -------------------------------------------------------------------------------------------------------------------- |
+| 0        | CMD_BYTE      | A1                                                                                                                   |
+| 1        | Error Code    | 0 - Ok<br/>4 - Invalid parameters: missing/extra input data or Key ID greater than 127<br/>127 - Persistent storage failure; the key pair remains stored<br/>133 - No key pair is stored at the selected Key ID |
+| 2 - 3    | Response Size | 16 bits value (MSB LSB): always 0x0000                                                                               |
+
+**ESP32 implementation note:** Keys are stored in FFat. `/ssh_keys.map` holds the 16-byte bitmap; Key ID N uses `/NNN_priv.pem` (PEM private key) and `/NNN_pub.pem` (OpenSSH public key line). The map is loaded lazily on the first key operation and checked against file existence, with missing entries cleared. If `/ssh_keys.map` exists but cannot be read or is not exactly 16 bytes, key operations return `SSH_ERR_NO_RSS` (127) until the device or filesystem is reset. Replacing a key clears its bitmap bit, commits the map, and deletes the old key files before the new key is generated or imported; if the replacement then fails, that key ID is left empty. `SSH_KEY_GEN` creates ECDSA P-256 keys. `SSH_KEY_IMPORT` accepts LibSSH-ESP32-supported private keys up to 8192 bytes accumulated in chunks of at most 2048 bytes. The legacy `/ssh_key_priv.pem` and `/ssh_key_pub.pem` files from older firmware are ignored.
 
 #### <a name="cusshscpopen"></a> SSH_SCP_OPEN
 

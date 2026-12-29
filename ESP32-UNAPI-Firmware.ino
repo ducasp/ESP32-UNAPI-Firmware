@@ -82,6 +82,12 @@ struct SshSftpReader;
 struct SshSftpAttrs;
 
 #define HTTP_PACKET_SIZE 2048
+#define HTTP_TIMEOUT_MS 15000UL
+#define HTTP_NETWORK_CHECK_INTERVAL_MS 100UL
+#define HTTP_BODY_NONE 0
+#define HTTP_BODY_LENGTH 1
+#define HTTP_BODY_CHUNKED 2
+#define HTTP_BODY_CLOSE 3
 SET_LOOP_TASK_STACK_SIZE(65536); // 64KB stack — best balance for DRAM vs headroom
 unsigned char uchTLSHost[256];
 bool bHasHostName = false;
@@ -150,9 +156,17 @@ bool bSkipStateCheck = false;
 static bool http_connected = false;
 static HTTPClient http;
 static WiFiClient client;
-static WiFiClient *stream = NULL;
+static WiFiClientSecure httpsClient;
+static NetworkClient *stream = NULL;
+static char http_chunk_header[16];
 static unsigned int http_chunk_size = 0;
 static unsigned int http_chunk_header_idx = 0;
+static bool http_chunk_header_ext = false;
+static bool http_chunk_header_overflow = false;
+static byte http_body_mode = HTTP_BODY_NONE;
+static unsigned long http_body_remaining = 0;
+static bool http_body_done = false;
+static bool http_clientConfigured = false;
 static unsigned long longTimeOut2;
 static bool bRS232UpdateAllowed = false;
 
@@ -170,22 +184,38 @@ static byte      sshSubsystems[4]           = {0, 0, 0, 0};
 static uint8_t   sshPendingHash[4][SSH_KNOWN_HOST_HASH_SIZE];
 static bool      sshPendingHashValid[4]    = {false, false, false, false};
 static uint8_t   sshPendingAuthType[4];     // 0=pwd, 1=pubkey, 3=anon
+static uint8_t   sshPendingKeyId[4];
 static char      sshPendingUser[4][SSH_CRED_USER_MAX];
 static uint8_t   sshPendingSecret[SSH_CRED_SECRET_MAX];
 static uint16_t  sshPendingSecretLen;
 static bool      sshPendingValid[4]         = {false, false, false, false};
 
-// SSH key pair management
-static ssh_key g_sshKeyPair = NULL;
-static bool    g_sshKeyLoaded = false;
+// Chunked export/import state
+static File      g_exportFile;
+static bool      g_exportActive = false;
+static byte      g_exportKeyId = 0;
+static byte      g_exportWhat = 0;
+static size_t    g_exportLen = 0;
+static size_t    g_exportOff = 0;
+static size_t    g_exportPrivLen = 0;
+static size_t    g_exportPubLen = 0;
+static bool      sshImportActive = false;
+static byte      sshImportKeyId = 0;
+static bool      sshKeyStoreReady = false;
+static uint8_t   sshKeyMapCache[SSH_KEY_MAP_SIZE];
 
-// Chunked export state — reads from FFat key files directly
-static File     g_exportFile;
-static size_t   g_exportLen = 0;
-static size_t   g_exportOff = 0;
+// DNS/network diagnostics and recovery state
+static unsigned int dnsFailureCount = 0;
+static unsigned int dnsTimeoutCount = 0;
+static int          lastDnsError = 0;
+static unsigned long lastDnsErrorElapsedMs = 0;
+static bool         dnsTimeoutRecoveryPending = false;
+static unsigned long lastDnsTimeoutAt = 0;
+static unsigned int wifiRecoveryCount = 0;
 
 // ======================== Helper Functions ========================
-void WaitConnectionIfNeeded(bool bFastReturn);
+bool WaitConnectionIfNeeded(bool bFastReturn);
+static bool heapHasHeadroom(size_t minFree, size_t minLargestBlock);
 void DisableRadio();
 void RadioUpdateStatus();
 void ScheduleTimeoutCheck();
@@ -212,16 +242,90 @@ static inline void wifiLedInit() {
 #endif
 }
 
+static void http_resetBodyState() {
+  http_chunk_size = 0;
+  http_chunk_header_idx = 0;
+  http_chunk_header_ext = false;
+  http_chunk_header_overflow = false;
+  http_body_mode = HTTP_BODY_NONE;
+  http_body_remaining = 0;
+  http_body_done = false;
+}
+
+static void http_configureClient() {
+  if (http_clientConfigured)
+    return;
+
+  // Vendor HTTP has no connection-reuse API, so always close the socket after
+  // each transfer instead of leaving keep-alive sockets alive.
+  http.setReuse(false);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  // File-Hunter redirects the default ESP32HTTPClient user agent because it
+  // contains "ESP32"; match the ESP8266 firmware user agent instead so file
+  // downloads are not refused.
+  http.setUserAgent("ESP8266HTTPClient");
+  static const char *headerKeys[] = {"Transfer-Encoding"};
+  http.collectHeaders(headerKeys, 1);
+  http_clientConfigured = true;
+}
+
+// Appends one text-mode payload byte. Returns true when the current response
+// packet is ready: a complete line was terminated, or the packet filled up
+// and still got a NUL terminator in the last byte.
+static bool http_appendTextByte(byte *btCommandData, unsigned int *uiCmdDataLen,
+                                unsigned int &idx, uint8_t data) {
+  if (data == 10) {
+    btCommandData[idx++] = 0;
+    *uiCmdDataLen = idx;
+    return true;
+  }
+  btCommandData[idx++] = data;
+  if (idx == HTTP_PACKET_SIZE - 1) {
+    btCommandData[idx++] = 0;
+    *uiCmdDataLen = idx;
+    return true;
+  }
+  return false;
+}
+
 static byte http_open(const char *url) {
   http_close();
 
-  WaitConnectionIfNeeded(false);
+  bool secure;
+  if (strncmp(url, "http://", 7) == 0)
+    secure = false;
+  else if (strncmp(url, "https://", 8) == 0)
+    secure = true;
+  else
+    return http_close(UNAPI_ERR_INV_PARAM);
 
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!WaitConnectionIfNeeded(false)) {
     return http_close(UNAPI_ERR_NO_NETWORK);
   }
 
-  if (!http.begin(client, url)) {
+  http_configureClient();
+
+  NetworkClient *selectedClient = &client;
+  if (secure) {
+    bool headroomOk = heapHasHeadroom(TLS_MIN_FREE_HEAP, TLS_MIN_LARGEST_BLOCK);
+    if (!headroomOk) {
+      // Recent socket/TLS teardown frees some lwIP buffers asynchronously.
+      for (unsigned int i = 0; i < 10 && !headroomOk; i++) {
+        delay(20);
+        headroomOk = heapHasHeadroom(TLS_MIN_FREE_HEAP, TLS_MIN_LARGEST_BLOCK);
+      }
+    }
+    if (!headroomOk)
+      return http_close(UNAPI_ERR_NO_FREE_CONN);
+
+    httpsClient.stop();
+    httpsClient.setHandshakeTimeout((HTTP_TIMEOUT_MS + 999UL) / 1000UL);
+    httpsClient.setInsecure();
+    selectedClient = &httpsClient;
+  }
+
+  if (!http.begin(*selectedClient, url)) {
     return http_close(UNAPI_ERR_NO_CONN);
   }
 
@@ -231,75 +335,272 @@ static byte http_open(const char *url) {
 
   http_connected = true;
   stream = http.getStreamPtr();
-  http_chunk_size = 0;
-  http_chunk_header_idx = 0;
+
+  bool chunked = http.header("Transfer-Encoding").equalsIgnoreCase("chunked");
+  int bodyLength = http.getSize();
+  if (chunked) {
+    http_body_mode = HTTP_BODY_CHUNKED;
+  } else if (bodyLength >= 0) {
+    http_body_mode = HTTP_BODY_LENGTH;
+    http_body_remaining = (unsigned long)bodyLength;
+    http_body_done = (bodyLength == 0);
+  } else {
+    http_body_mode = HTTP_BODY_CLOSE;
+  }
+
+  if (stream == NULL) {
+    if (http_body_mode == HTTP_BODY_CHUNKED ||
+        (http_body_mode == HTTP_BODY_LENGTH && http_body_remaining > 0)) {
+      return http_close(UNAPI_ERR_NO_CONN);
+    }
+    // A 200 response with an empty body and no stream left is complete.
+    http_body_done = true;
+  }
 
   return UNAPI_ERR_OK;
 }
 
 static byte http_receive(byte *btCommandData, unsigned int *uiCmdDataLen, bool read_text) {
-  static char http_chunk_header[8];
   unsigned int idx = 0;
+  unsigned long lastNetCheckMs = millis();
+  unsigned long lastDataMs = lastNetCheckMs;
+
+  if (!http_connected || stream == NULL) {
+    *uiCmdDataLen = 0;
+    return http_close(UNAPI_ERR_NO_CONN);
+  }
+  if (http_body_done) {
+    *uiCmdDataLen = 0;
+    return http_close(UNAPI_ERR_NO_DATA);
+  }
+  if (!networkIsReady()) {
+    *uiCmdDataLen = 0;
+    return http_close(UNAPI_ERR_NO_NETWORK);
+  }
 
   while (1) {
-    if (WiFi.status() != WL_CONNECTED) {
-      *uiCmdDataLen = idx;
-      return http_close(UNAPI_ERR_NO_NETWORK);
-    }
-
-    if (!http.connected() || !http_connected) {
-      *uiCmdDataLen = idx;
-      return http_close(UNAPI_ERR_NO_CONN);
-    }
-
-    unsigned int available = stream->available();
-    while (available--) {
-      uint8_t data = stream->read();
-      if (http_chunk_size > 0) {
-        http_chunk_size--;
-        if (read_text && data == 10) {
-          btCommandData[idx++] = 0;
+    int available = stream->available();
+    if (available <= 0) {
+      if (http_body_mode == HTTP_BODY_CLOSE) {
+        if (!stream->connected()) {
+          if (idx == 0) {
+            *uiCmdDataLen = 0;
+            return http_close(UNAPI_ERR_NO_DATA);
+          }
+          http_body_done = true;
+          if (read_text)
+            btCommandData[idx++] = 0;
           *uiCmdDataLen = idx;
           return UNAPI_ERR_OK;
         }
-        btCommandData[idx++] = data;
-        if (idx == HTTP_PACKET_SIZE) {
-          *uiCmdDataLen = idx;
-          return UNAPI_ERR_OK;
-        }
-      } else {
-        if (http_chunk_header_idx > 0 && data == 10) {
-          http_chunk_header[http_chunk_header_idx] = 0;
-          sscanf(http_chunk_header, "%x", &http_chunk_size);
-          http_chunk_header_idx = 0;
-          if (http_chunk_size == 0) {
-            *uiCmdDataLen = idx;
-            if (idx > 0) {
-              return UNAPI_ERR_OK;
-            } else {
-              return http_close(UNAPI_ERR_NO_DATA);
-            }
-          }
-        } else {
-          if (data > 32) {
-            if (http_chunk_header_idx < sizeof(http_chunk_header)) {
-              http_chunk_header[http_chunk_header_idx++] = data;
-            }
-          }
-        }
+      } else if (!stream->connected()) {
+        *uiCmdDataLen = idx;
+        return http_close(UNAPI_ERR_NO_CONN);
       }
+
+      unsigned long now = millis();
+      if ((unsigned long)(now - lastNetCheckMs) >= HTTP_NETWORK_CHECK_INTERVAL_MS) {
+        if (!networkIsReady()) {
+          *uiCmdDataLen = idx;
+          return http_close(UNAPI_ERR_NO_NETWORK);
+        }
+        lastNetCheckMs = now;
+      }
+      if ((unsigned long)(now - lastDataMs) >= HTTP_TIMEOUT_MS) {
+        *uiCmdDataLen = idx;
+        return http_close(UNAPI_ERR_NO_CONN);
+      }
+      delay(1);
+      continue;
     }
+
+    if (http_body_mode == HTTP_BODY_LENGTH || http_body_mode == HTTP_BODY_CLOSE) {
+      bool fixed = (http_body_mode == HTTP_BODY_LENGTH);
+      unsigned int budget = (unsigned int)available;
+      if (fixed && (unsigned long)budget > http_body_remaining)
+        budget = (unsigned int)http_body_remaining;
+
+      if (read_text) {
+        bool consumedAny = false;
+        for (unsigned int i = 0; i < budget; i++) {
+          int value = stream->read();
+          if (value < 0)
+            break;
+          consumedAny = true;
+          if (fixed)
+            http_body_remaining--;
+          bool packetReady = http_appendTextByte(btCommandData, uiCmdDataLen,
+                                                 idx, (uint8_t)value);
+          if (fixed && http_body_remaining == 0) {
+            http_body_done = true;
+            if (!packetReady) {
+              btCommandData[idx++] = 0;
+              *uiCmdDataLen = idx;
+            }
+            return UNAPI_ERR_OK;
+          }
+          if (packetReady)
+            return UNAPI_ERR_OK;
+        }
+        if (consumedAny)
+          lastDataMs = millis();
+        continue;
+      }
+
+      if (budget > HTTP_PACKET_SIZE - idx)
+        budget = HTTP_PACKET_SIZE - idx;
+      int readCount = stream->read(btCommandData + idx, budget);
+      if (readCount <= 0) {
+        delay(1);
+        continue;
+      }
+      idx += (unsigned int)readCount;
+      if (fixed) {
+        http_body_remaining -= (unsigned long)readCount;
+        if (http_body_remaining == 0)
+          http_body_done = true;
+      }
+      lastDataMs = millis();
+      if (http_body_done || idx >= HTTP_PACKET_SIZE) {
+        *uiCmdDataLen = idx;
+        return UNAPI_ERR_OK;
+      }
+      continue;
+    }
+
+    if (http_chunk_size > 0) {
+      unsigned int budget = (unsigned int)available;
+      if (budget > http_chunk_size)
+        budget = http_chunk_size;
+
+      if (read_text) {
+        bool consumedAny = false;
+        for (unsigned int i = 0; i < budget; i++) {
+          int value = stream->read();
+          if (value < 0)
+            break;
+          consumedAny = true;
+          http_chunk_size--;
+          if (http_appendTextByte(btCommandData, uiCmdDataLen, idx, (uint8_t)value))
+            return UNAPI_ERR_OK;
+        }
+        if (consumedAny)
+          lastDataMs = millis();
+        continue;
+      }
+
+      if (budget > HTTP_PACKET_SIZE - idx)
+        budget = HTTP_PACKET_SIZE - idx;
+      int readCount = stream->read(btCommandData + idx, budget);
+      if (readCount <= 0) {
+        delay(1);
+        continue;
+      }
+      idx += (unsigned int)readCount;
+      http_chunk_size -= (unsigned int)readCount;
+      lastDataMs = millis();
+      if (idx >= HTTP_PACKET_SIZE) {
+        *uiCmdDataLen = idx;
+        return UNAPI_ERR_OK;
+      }
+      continue;
+    }
+
+    // Chunk-size line: tolerate CR/whitespace and ignore any extension after
+    // ';', but reject an empty, non-hex or overflowing size as a broken stream.
+    bool consumedAny = false;
+    while (available > 0) {
+      int value = stream->read();
+      if (value < 0)
+        break;
+      available--;
+      consumedAny = true;
+      uint8_t data = (uint8_t)value;
+      if (data == 10) {
+        if (http_chunk_header_overflow) {
+          *uiCmdDataLen = idx;
+          return http_close(UNAPI_ERR_NO_CONN);
+        }
+        if (http_chunk_header_idx == 0) {
+          if (http_chunk_header_ext) {
+            *uiCmdDataLen = idx;
+            return http_close(UNAPI_ERR_NO_CONN);
+          }
+          // Blank line between chunks: skip.
+          continue;
+        }
+        http_chunk_header[http_chunk_header_idx] = 0;
+        unsigned long chunkSize = 0;
+        bool valid = true;
+        for (unsigned int i = 0; i < http_chunk_header_idx; i++) {
+          char c = http_chunk_header[i];
+          unsigned int digit;
+          if (c >= '0' && c <= '9')
+            digit = c - '0';
+          else if (c >= 'a' && c <= 'f')
+            digit = c - 'a' + 10;
+          else if (c >= 'A' && c <= 'F')
+            digit = c - 'A' + 10;
+          else {
+            valid = false;
+            break;
+          }
+          if (chunkSize > (0xFFFFFFFFUL - digit) / 16) {
+            valid = false;
+            break;
+          }
+          chunkSize = chunkSize * 16 + digit;
+        }
+        http_chunk_header_idx = 0;
+        http_chunk_header_ext = false;
+        http_chunk_header_overflow = false;
+        if (!valid) {
+          *uiCmdDataLen = idx;
+          return http_close(UNAPI_ERR_NO_CONN);
+        }
+        if (chunkSize == 0) {
+          http_body_done = true;
+          if (idx > 0) {
+            if (read_text)
+              btCommandData[idx++] = 0;
+            *uiCmdDataLen = idx;
+            return UNAPI_ERR_OK;
+          }
+          *uiCmdDataLen = 0;
+          return http_close(UNAPI_ERR_NO_DATA);
+        }
+        http_chunk_size = (unsigned int)chunkSize;
+        break;
+      }
+      if (http_chunk_header_ext)
+        continue;
+      if (data == ';') {
+        http_chunk_header_ext = true;
+        continue;
+      }
+      if (data <= 32)
+        continue;
+      if (http_chunk_header_idx < sizeof(http_chunk_header) - 1)
+        http_chunk_header[http_chunk_header_idx++] = (char)data;
+      else
+        http_chunk_header_overflow = true;
+    }
+    if (consumedAny)
+      lastDataMs = millis();
   }
 }
 
 static void http_close(void) {
   http_connected = false;
+  stream = NULL;
+  http_resetBodyState();
   http.end();
+  client.stop();
+  httpsClient.stop();
 }
 
 static uint8_t http_close(uint8_t err) {
   http_close();
-  http_connected = false;
   return err;
 }
 
@@ -377,6 +678,35 @@ void saveFileConfig() {
   EEPROM.commit();
 }
 
+static bool radioAlwaysOn() {
+  return stDeviceConfiguration.ucAlwaysOn != 0 ||
+         stDeviceConfiguration.uiRadioOffTimer == 0;
+}
+
+static bool normalizeRadioConfig() {
+  bool changed = false;
+  if (stDeviceConfiguration.ucAlwaysOn) {
+    if (stDeviceConfiguration.ucAlwaysOn != 1) {
+      stDeviceConfiguration.ucAlwaysOn = 1;
+      changed = true;
+    }
+    if (stDeviceConfiguration.uiRadioOffTimer != 0) {
+      stDeviceConfiguration.uiRadioOffTimer = 0;
+      changed = true;
+    }
+  } else if (stDeviceConfiguration.uiRadioOffTimer == 0) {
+    stDeviceConfiguration.ucAlwaysOn = 1;
+    changed = true;
+  } else if (stDeviceConfiguration.uiRadioOffTimer < 30) {
+    stDeviceConfiguration.uiRadioOffTimer = 30;
+    changed = true;
+  } else if (stDeviceConfiguration.uiRadioOffTimer > 600) {
+    stDeviceConfiguration.uiRadioOffTimer = 600;
+    changed = true;
+  }
+  return changed;
+}
+
 bool validateConfigFile() {
   bool bReturn = false;
   EEPROM.get(0,stDeviceConfiguration);
@@ -442,34 +772,65 @@ bool validateConfigFile() {
       memset(stDeviceConfiguration.ucManualMask,0,4);
       memset(stDeviceConfiguration.ucManualDNS1,0,4);
       memset(stDeviceConfiguration.ucManualDNS2,0,4);
+      normalizeRadioConfig();
       saveFileConfig();
     }
   }
+
+  if (bReturn && normalizeRadioConfig())
+    saveFileConfig();
 
   return bReturn;
 }
 
 void ScheduleTimeoutCheck() {
+    if (radioAlwaysOn())
+      return;
     tickerRadioOff.once(stDeviceConfiguration.uiRadioOffTimer, []() { bDisableRadioPending = true; });
 }
 
 void  CancelTimeoutCheck() {
   tickerRadioOff.detach();
+  bDisableRadioPending = false;
 }
 
-void WaitConnectionIfNeeded(bool bFastReturn = false) {
-  if (WiFi.status() != WL_CONNECTED) {
+static inline bool isZeroIP(const IPAddress &ip) {
+  return (ip[0] | ip[1] | ip[2] | ip[3]) == 0;
+}
+
+static bool networkIsReady() {
+  if (WiFi.status() != WL_CONNECTED)
+    return false;
+  return !isZeroIP(WiFi.localIP());
+}
+
+static bool parseIpv4Literal(const char *text, IPAddress &out) {
+  IPAddress parsed;
+  if (!parsed.fromString(text) || parsed.type() != IPv4)
+    return false;
+  out = parsed;
+  return true;
+}
+
+bool WaitConnectionIfNeeded(bool bFastReturn = false) {
+  if (!networkIsReady()) {
     unsigned long timeout = millis() + (bFastReturn ? 6500 : 10000);
-    while (WiFi.status() != WL_CONNECTED && millis() < timeout) {
-      yield();
+    while (!networkIsReady() && millis() < timeout) {
+      delay(10);
     }
   }
+  return networkIsReady();
 }
 
-byte checkOpenConnections() {
+static byte poolConnectionCount() {
   byte count = 0;
   for (int i = 0; i < 4; i++)
     if (btConnections[i] != CONN_CLOSED) count++;
+  return count;
+}
+
+byte checkOpenConnections() {
+  byte count = poolConnectionCount();
   // So radio is not disabled during OTA transfer or file hunter http transfer
   if ((count == 0) && ((bHTTPTransfer)||(http_connected)))
     count = 1;
@@ -605,10 +966,41 @@ static void buildTelemetryPayload(uint8_t *out) {
 }
 #endif
 
+static const char *wifiStatusName(wl_status_t status) {
+  switch (status) {
+    case WL_IDLE_STATUS: return "IDLE";
+    case WL_NO_SSID_AVAIL: return "NO_SSID_AVAIL";
+    case WL_SCAN_COMPLETED: return "SCAN_COMPLETED";
+    case WL_CONNECTED: return "CONNECTED";
+    case WL_CONNECT_FAILED: return "CONNECT_FAILED";
+    case WL_CONNECTION_LOST: return "CONNECTION_LOST";
+    case WL_DISCONNECTED: return "DISCONNECTED";
+    case WL_STOPPED: return "STOPPED";
+    case WL_NO_SHIELD: return "NO_SHIELD";
+    default: return "UNKNOWN";
+  }
+}
+
 void deviceHealth() {
   //wifiLedSet(!bLedStatus);
   Serial.printf("Free_Heap: %u | Max_Block: %u\n", heap_caps_get_free_size(MALLOC_CAP_8BIT), heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   Serial.printf("FFAT - Free space: %lu Total FFAspace:%lu\n", (unsigned long)FFat.freeBytes(), (unsigned long)FFat.totalBytes());
+  wl_status_t wifiStatus = WiFi.status();
+  IPAddress localIp = WiFi.localIP();
+  IPAddress gateway = WiFi.gatewayIP();
+  IPAddress dns1 = WiFi.dnsIP(0);
+  IPAddress dns2 = WiFi.dnsIP(1);
+  Serial.printf("WiFi: %s (%u) | On: %u | IP: %u.%u.%u.%u | GW: %u.%u.%u.%u | DNS1: %u.%u.%u.%u | DNS2: %u.%u.%u.%u\n",
+                wifiStatusName(wifiStatus), (unsigned)wifiStatus, bWiFiOn ? 1U : 0U,
+                (unsigned)localIp[0], (unsigned)localIp[1], (unsigned)localIp[2], (unsigned)localIp[3],
+                (unsigned)gateway[0], (unsigned)gateway[1], (unsigned)gateway[2], (unsigned)gateway[3],
+                (unsigned)dns1[0], (unsigned)dns1[1], (unsigned)dns1[2], (unsigned)dns1[3],
+                (unsigned)dns2[0], (unsigned)dns2[1], (unsigned)dns2[2], (unsigned)dns2[3]);
+  Serial.printf("Uptime: %lu s | DNS failures: %u | DNS timeouts: %u | WiFi recoveries: %u\n",
+                (unsigned long)(millis() / 1000UL), dnsFailureCount, dnsTimeoutCount,
+                wifiRecoveryCount);
+  Serial.printf("Last DNS error: %d after %lu ms\n", lastDnsError,
+                lastDnsErrorElapsedMs);
   File root = FFat.open("/");
   File file = root.openNextFile();
   while (file) {
@@ -623,10 +1015,6 @@ void deviceHealth() {
 }
 
 // ======================== Manual IP configuration ========================
-
-static inline bool isZeroIP(const IPAddress &ip) {
-  return (ip[0] | ip[1] | ip[2] | ip[3]) == 0;
-}
 
 static void ipToConfigBytes(unsigned char *dst, const IPAddress &ip) {
   dst[0] = ip[0];
@@ -659,6 +1047,15 @@ static void syncManualToConfig() {
 
 // Apply the cached manual addresses to the network stack. Only called when
 // the IP address group is configured as manual.
+static bool getManualDNSPair(const IPAddress &current1, const IPAddress &current2,
+                             IPAddress &d1, IPAddress &d2) {
+  if (bDNSAutomatic || (isZeroIP(manualDNS1) && isZeroIP(manualDNS2)))
+    return false;
+  d1 = isZeroIP(manualDNS1) ? current1 : manualDNS1;
+  d2 = isZeroIP(manualDNS2) ? current2 : manualDNS2;
+  return true;
+}
+
 static void applyManualIPConfig() {
   if (isZeroIP(manualLocalIP))
     return; // local IP not known yet, nothing to apply
@@ -670,9 +1067,10 @@ static void applyManualIPConfig() {
 
   IPAddress d1 = WiFi.dnsIP(0);
   IPAddress d2 = WiFi.dnsIP(1);
-  if (!bDNSAutomatic) {
-    if (!isZeroIP(manualDNS1)) d1 = manualDNS1;
-    if (!isZeroIP(manualDNS2)) d2 = manualDNS2;
+  IPAddress md1, md2;
+  if (getManualDNSPair(d1, d2, md1, md2)) {
+    d1 = md1;
+    d2 = md2;
   }
   WiFi.config(manualLocalIP, gw, mask, d1, d2);
 }
@@ -680,10 +1078,11 @@ static void applyManualIPConfig() {
 // Apply the cached manual DNS servers. Uses a DNS only API so the DHCP
 // client state of the IP address group is not altered.
 static void applyManualDNS() {
-  if (isZeroIP(manualDNS1) && isZeroIP(manualDNS2))
+  IPAddress c1 = WiFi.dnsIP(0);
+  IPAddress c2 = WiFi.dnsIP(1);
+  IPAddress d1, d2;
+  if (!getManualDNSPair(c1, c2, d1, d2))
     return;
-  IPAddress d1 = isZeroIP(manualDNS1) ? WiFi.dnsIP(0) : manualDNS1;
-  IPAddress d2 = isZeroIP(manualDNS2) ? WiFi.dnsIP(1) : manualDNS2;
   WiFi.setDNS(d1, d2);
 }
 
@@ -691,6 +1090,169 @@ static void applyManualDNS() {
 static void restartDHCP() {
   WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0),
               IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
+}
+
+// Read the current DNS servers once, restore manual DNS if it drifted from
+// DHCP, and report whether at least one DNS server is configured.
+static bool ensureDnsServers(IPAddress &d1, IPAddress &d2) {
+  d1 = WiFi.dnsIP(0);
+  d2 = WiFi.dnsIP(1);
+  IPAddress md1, md2;
+  if (getManualDNSPair(d1, d2, md1, md2)) {
+    if (d1 != md1 || d2 != md2)
+      WiFi.setDNS(md1, md2);
+    d1 = md1;
+    d2 = md2;
+  }
+  return !isZeroIP(d1) || !isZeroIP(d2);
+}
+
+static void reapplyManualDNSIfDrifted() {
+  IPAddress d1, d2;
+  ensureDnsServers(d1, d2);
+}
+
+static byte dnsResolveHost(const char *host, IPAddress &result) {
+  result = IPAddress(0, 0, 0, 0);
+  IPAddress literal;
+  if (parseIpv4Literal(host, literal)) {
+    result = literal;
+    if (isZeroIP(result) || result == IPAddress(255, 255, 255, 255))
+      return UNAPI_ERR_DNS;
+    return UNAPI_ERR_OK;
+  }
+
+  if (!WaitConnectionIfNeeded(false))
+    return UNAPI_ERR_NO_NETWORK;
+  IPAddress d1, d2;
+  if (!ensureDnsServers(d1, d2))
+    return UNAPI_ERR_NO_DNS;
+
+  bool timeoutObserved = false;
+  int hostError = 0;
+  unsigned long worstElapsedMs = 0;
+  byte failureResult = UNAPI_ERR_DNS;
+  for (byte attempt = 0; attempt < 2; ++attempt) {
+    unsigned long started = millis();
+    int hostResult = WiFi.hostByName(host, result);
+    unsigned long elapsedMs = millis() - started;
+    if (elapsedMs > worstElapsedMs)
+      worstElapsedMs = elapsedMs;
+    if (hostResult == 1 && !isZeroIP(result) &&
+        result != IPAddress(255, 255, 255, 255)) {
+      dnsTimeoutRecoveryPending = false;
+      return UNAPI_ERR_OK;
+    }
+    hostError = hostResult;
+    bool slow = elapsedMs >= 1000UL;
+    if (slow)
+      timeoutObserved = true;
+    if (attempt == 0) {
+      if (!slow)
+        break; // definitive fast failure; retrying will not help
+      delay(500);
+      yield();
+      if (!networkIsReady()) {
+        failureResult = UNAPI_ERR_NO_NETWORK;
+        break;
+      }
+      if (!ensureDnsServers(d1, d2)) {
+        failureResult = UNAPI_ERR_NO_DNS;
+        break;
+      }
+    }
+  }
+
+  dnsFailureCount++;
+  lastDnsError = hostError;
+  lastDnsErrorElapsedMs = worstElapsedMs;
+  if (timeoutObserved) {
+    dnsTimeoutCount++;
+    dnsTimeoutRecoveryPending = true;
+    lastDnsTimeoutAt = millis();
+  }
+  return failureResult;
+}
+
+static unsigned long networkLastRecoveryAt = 0;
+static unsigned long networkLinkDownSince = 0;
+static unsigned long networkDnsEmptySince = 0;
+
+static bool networkRecoveryAllowed(unsigned long now) {
+  return networkLastRecoveryAt == 0 ||
+         (now - networkLastRecoveryAt) >= 30000UL;
+}
+
+static void triggerWiFiRecovery(unsigned long now) {
+  networkLastRecoveryAt = now;
+  dnsTimeoutRecoveryPending = false;
+  wifiRecoveryCount++;
+  WiFi.reconnect();
+}
+
+static void networkWatchdog() {
+  static unsigned long lastCheck = 0;
+  unsigned long now = millis();
+
+  if ((unsigned long)(now - lastCheck) < 1000UL)
+    return;
+  lastCheck = now;
+
+  if (!bWiFiOn || stDeviceConfiguration.ucAutoClock == 3) {
+    networkLinkDownSince = 0;
+    networkDnsEmptySince = 0;
+    return;
+  }
+
+  bool ready = networkIsReady();
+  bool dnsOk = true;
+  if (ready) {
+    IPAddress d1, d2;
+    dnsOk = ensureDnsServers(d1, d2);
+  }
+
+  if (ready && dnsOk) {
+    networkLinkDownSince = 0;
+    networkDnsEmptySince = 0;
+    if (dnsTimeoutRecoveryPending &&
+        (now - lastDnsTimeoutAt) >= 1000UL &&
+        checkOpenConnections() == 0 &&
+        networkRecoveryAllowed(now)) {
+      triggerWiFiRecovery(now);
+    }
+    return;
+  }
+
+  if (!ready) {
+    networkDnsEmptySince = 0;
+    if (networkLinkDownSince == 0) {
+      networkLinkDownSince = now;
+      return;
+    }
+    if ((now - networkLinkDownSince) >= 15000UL &&
+        networkRecoveryAllowed(now)) {
+      triggerWiFiRecovery(now);
+      networkLinkDownSince = now;
+    }
+    return;
+  }
+
+  // Connected with an empty DNS list. Do not drop active sessions; the
+  // five-second timer starts only while no connections are open.
+  networkLinkDownSince = 0;
+  if (checkOpenConnections() != 0) {
+    networkDnsEmptySince = now;
+    return;
+  }
+  if (networkDnsEmptySince == 0) {
+    networkDnsEmptySince = now;
+    return;
+  }
+  if ((now - networkDnsEmptySince) >= 5000UL &&
+      networkRecoveryAllowed(now)) {
+    triggerWiFiRecovery(now);
+    networkDnsEmptySince = now;
+  }
 }
 
 void setup() {
@@ -746,7 +1308,7 @@ void setup() {
 
   // SSH transfer buffers are allocated on demand from FFat files
 
-  sshInitKeyPair();
+  sshEnsureKeyMapExists();
   initKnownHostsFile();
 
   WiFi.setSleep(false);
@@ -763,7 +1325,7 @@ void setup() {
     WiFi.setMinSecurity(WIFI_AUTH_WPA2_PSK);
     //WiFi.setTxPower(WIFI_POWER_15dBm);
     bWiFiOn = true;
-    if (!stDeviceConfiguration.ucAlwaysOn)
+    if (!radioAlwaysOn())
       ScheduleTimeoutCheck();
   }
   else
@@ -795,10 +1357,9 @@ void DisableRadio () {
     {
       bWiFiOn = false;
       RadioUpdateStatus();
-      RadioUpdateStatus();
     }
   }
-  else if ((!stDeviceConfiguration.ucAlwaysOn)&&(stDeviceConfiguration.ucAutoClock != 3))
+  else if ((!radioAlwaysOn())&&(stDeviceConfiguration.ucAutoClock != 3))
     ScheduleTimeoutCheck();
 }
 
@@ -806,7 +1367,7 @@ void RadioUpdateStatus () {
   if (bWiFiOn){
     WiFi.mode(WIFI_STA);
     WiFi.begin();
-    if (!stDeviceConfiguration.ucAlwaysOn)
+    if (!radioAlwaysOn())
       ScheduleTimeoutCheck();
   }
   else
@@ -1275,6 +1836,7 @@ void TcpReceive (byte btCMDConnNumber, uint16_t ui16RcvSize, byte * btCommandDat
 }
 
 void WarmBoot() {
+  http_close();
   byte bti;
   for (bti=0;bti<4;++bti)
   {
@@ -1300,9 +1862,12 @@ void WarmBoot() {
     // approval would survive the warm boot and block new SSH_OPEN calls
     sshPendingValid[bti] = false;
     sshPendingHashValid[bti] = false;
+    sshPendingKeyId[bti] = 0;
     sshSubsystems[bti] = 0;
   }
   sshPendingSecretLen = 0;
+  if (g_exportActive) sshExportCleanup();
+  if (sshImportActive) sshImportCleanup();
   if ((!bWiFiOn)&&(stDeviceConfiguration.ucAutoClock!=3))
   {
     bWiFiOn = true;
@@ -1339,74 +1904,581 @@ static bool addHostToKnown(const uint8_t* hash) {
     return w == SSH_KNOWN_HOST_HASH_SIZE;
 }
 
-// ======================== Key Pair Persistence ========================
+// ======================== Key Store ========================
+#define SSH_IMPORT_TMP_FILE "/key_import.tmp"
+#define SSH_KEY_MAP_TMP_FILE "/ssh_keys.tmp"
+#define SSH_KEY_MAP_BAK_FILE "/ssh_keys.bak"
+#define SSH_KEY_PRIV_TMP_FILE "/key_priv.tmp"
+#define SSH_KEY_PUB_TMP_FILE "/key_pub.tmp"
+#define SSH_KEY_PRIV_BAK_FILE "/key_priv.bak"
+#define SSH_KEY_PUB_BAK_FILE "/key_pub.bak"
+#define SSH_KEY_PRIV_DEL_FILE "/key_priv.del"
+#define SSH_KEY_PUB_DEL_FILE "/key_pub.del"
 
-static bool sshSaveKeyPair(ssh_key key) {
-    char *privPem = NULL;
-    if (ssh_pki_export_privkey_base64(key, NULL, NULL, NULL, &privPem) != SSH_OK)
-        return false;
-
-    File f = FFat.open(SSH_KEY_PRIV_FILE, "w");
-    if (!f) { ssh_string_free_char(privPem); return false; }
-    f.write((uint8_t*)privPem, strlen(privPem));
-    f.close();
-
-    ssh_key pubKey = NULL;
-    if (ssh_pki_export_privkey_to_pubkey(key, &pubKey) == SSH_OK) {
-        char *pubB64 = NULL;
-        if (ssh_pki_export_pubkey_base64(pubKey, &pubB64) == SSH_OK) {
-            f = FFat.open(SSH_KEY_PUB_FILE, "w");
-            if (f) {
-                      const char *keyType = ssh_key_type_to_char(ssh_key_type(pubKey));
-                      f.write((uint8_t*)keyType, strlen(keyType));
-                      f.write((uint8_t*)" ", 1);
-                      f.write((uint8_t*)pubB64, strlen(pubB64));
-                      f.close();
-                  }
-            ssh_string_free_char(pubB64);
-        }
-        ssh_key_free(pubKey);
-    }
-
-    ssh_string_free_char(privPem);
-    return true;
-}
-
-static bool sshLoadKeyPair() {
-    if (g_sshKeyPair) { ssh_key_free(g_sshKeyPair); g_sshKeyPair = NULL; }
-
-    File f = FFat.open(SSH_KEY_PRIV_FILE, "r");
-    if (!f) return false;
-
-    size_t len = f.size();
-    char *pem = (char*)malloc(len + 1);
-    if (!pem) { f.close(); return false; }
-    f.read((uint8_t*)pem, len);
-    pem[len] = '\0';
-    f.close();
-
-    int rc = ssh_pki_import_privkey_base64(pem, NULL, NULL, NULL, &g_sshKeyPair);
-    free(pem);
-    return (rc == SSH_OK);
-}
-
-static void sshInitKeyPair() { g_sshKeyLoaded = sshLoadKeyPair(); }
-
-static void sshFreeKeyPair() {
-    if (g_sshKeyPair) { ssh_key_free(g_sshKeyPair); g_sshKeyPair = NULL; }
-    FFat.remove(SSH_KEY_PRIV_FILE);
-    FFat.remove(SSH_KEY_PUB_FILE);
-    g_sshKeyLoaded = false;
-}
+#define SSH_KEY_MAP_OK      0
+#define SSH_KEY_MAP_MISSING 1
+#define SSH_KEY_MAP_ERROR   2
 
 static void sshExportCleanup() {
     if (g_exportFile) g_exportFile.close();
-    g_exportLen = g_exportOff = 0;
+    g_exportActive = false;
+    g_exportKeyId = 0;
+    g_exportWhat = 0;
+    g_exportLen = 0;
+    g_exportOff = 0;
+    g_exportPrivLen = 0;
+    g_exportPubLen = 0;
 }
 
 static void sshImportCleanup() {
-    if (FFat.exists("/key_import.tmp"))
-        FFat.remove("/key_import.tmp");
+    if (FFat.exists(SSH_IMPORT_TMP_FILE))
+        FFat.remove(SSH_IMPORT_TMP_FILE);
+    sshImportActive = false;
+    sshImportKeyId = 0;
+}
+
+static void sshFileRemoveIfExists(const char *path) {
+    if (FFat.exists(path))
+        FFat.remove(path);
+}
+
+static bool sshKeyValidId(byte keyId) {
+    return keyId <= SSH_KEY_MAX_ID;
+}
+
+static void sshKeyPrivPath(byte keyId, char *path, size_t pathSize) {
+    snprintf(path, pathSize, "/%03u_priv.pem", (unsigned)keyId);
+}
+
+static void sshKeyPubPath(byte keyId, char *path, size_t pathSize) {
+    snprintf(path, pathSize, "/%03u_pub.pem", (unsigned)keyId);
+}
+
+static bool sshKeyMapBit(const uint8_t *map, byte keyId) {
+    return (map[keyId >> 3] & (uint8_t)(1U << (keyId & 7))) != 0;
+}
+
+static void sshKeyMapSetBit(uint8_t *map, byte keyId, bool present) {
+    uint8_t mask = (uint8_t)(1U << (keyId & 7));
+    if (present)
+        map[keyId >> 3] |= mask;
+    else
+        map[keyId >> 3] &= (uint8_t)~mask;
+}
+
+static bool sshKeyPresent(byte keyId) {
+    return sshKeyMapBit(sshKeyMapCache, keyId);
+}
+
+static bool sshKeyWriteFile(const char *path, const uint8_t *data, size_t len) {
+    File f = FFat.open(path, "w");
+    if (!f) return false;
+    size_t written = f.write(data, len);
+    f.close();
+    return written == len;
+}
+
+static bool sshKeyMapSave(const uint8_t *map) {
+    if (!sshKeyWriteFile(SSH_KEY_MAP_TMP_FILE, map, SSH_KEY_MAP_SIZE))
+        return false;
+
+    bool hadOld = FFat.exists(SSH_KEY_MAP_FILE);
+    if (hadOld) {
+        sshFileRemoveIfExists(SSH_KEY_MAP_BAK_FILE);
+        if (!FFat.rename(SSH_KEY_MAP_FILE, SSH_KEY_MAP_BAK_FILE)) {
+            sshFileRemoveIfExists(SSH_KEY_MAP_TMP_FILE);
+            return false;
+        }
+    }
+    if (!FFat.rename(SSH_KEY_MAP_TMP_FILE, SSH_KEY_MAP_FILE)) {
+        if (hadOld) FFat.rename(SSH_KEY_MAP_BAK_FILE, SSH_KEY_MAP_FILE);
+        sshFileRemoveIfExists(SSH_KEY_MAP_TMP_FILE);
+        return false;
+    }
+    if (hadOld) sshFileRemoveIfExists(SSH_KEY_MAP_BAK_FILE);
+    memcpy(sshKeyMapCache, map, SSH_KEY_MAP_SIZE);
+    return true;
+}
+
+static byte sshKeyMapReadRaw(uint8_t *map) {
+    memset(map, 0, SSH_KEY_MAP_SIZE);
+    if (!FFat.exists(SSH_KEY_MAP_FILE))
+        return SSH_KEY_MAP_MISSING;
+
+    File f = FFat.open(SSH_KEY_MAP_FILE, "r");
+    if (!f) return SSH_KEY_MAP_ERROR;
+    if (f.size() != SSH_KEY_MAP_SIZE) {
+        f.close();
+        return SSH_KEY_MAP_ERROR;
+    }
+    size_t n = f.read(map, SSH_KEY_MAP_SIZE);
+    f.close();
+    if (n != SSH_KEY_MAP_SIZE)
+        return SSH_KEY_MAP_ERROR;
+    return SSH_KEY_MAP_OK;
+}
+
+static bool sshKeyMapValidate(uint8_t *map) {
+    bool changed = false;
+    for (byte id = 0; id <= SSH_KEY_MAX_ID; ++id) {
+        if (!sshKeyMapBit(map, id)) continue;
+        char privPath[24];
+        char pubPath[24];
+        sshKeyPrivPath(id, privPath, sizeof(privPath));
+        sshKeyPubPath(id, pubPath, sizeof(pubPath));
+        if (!FFat.exists(privPath) || !FFat.exists(pubPath)) {
+            sshKeyMapSetBit(map, id, false);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+static void sshKeyRemovePairFiles(byte keyId) {
+    char privPath[24];
+    char pubPath[24];
+    sshKeyPrivPath(keyId, privPath, sizeof(privPath));
+    sshKeyPubPath(keyId, pubPath, sizeof(pubPath));
+    sshFileRemoveIfExists(privPath);
+    sshFileRemoveIfExists(pubPath);
+}
+
+static byte sshKeyClearSlotForWrite(byte keyId) {
+    uint8_t map[SSH_KEY_MAP_SIZE];
+    memcpy(map, sshKeyMapCache, SSH_KEY_MAP_SIZE);
+    if (sshKeyMapBit(map, keyId)) {
+        sshKeyMapSetBit(map, keyId, false);
+        if (!sshKeyMapSave(map))
+            return SSH_ERR_NO_RSS;
+    }
+    sshKeyRemovePairFiles(keyId);
+    return UNAPI_ERR_OK;
+}
+
+static bool sshKeyStoreNewPair(byte keyId, ssh_key key) {
+    char *privPem = NULL;
+    ssh_key pubKey = NULL;
+    char *pubB64 = NULL;
+    const char *keyType = NULL;
+    char *pubLine = NULL;
+    char privPath[24];
+    char pubPath[24];
+    uint8_t map[SSH_KEY_MAP_SIZE];
+
+    if (ssh_pki_export_privkey_base64(key, NULL, NULL, NULL, &privPem) != SSH_OK)
+        return false;
+
+    if (ssh_pki_export_privkey_to_pubkey(key, &pubKey) == SSH_OK) {
+        keyType = ssh_key_type_to_char(ssh_key_type(pubKey));
+        if (keyType != NULL &&
+            ssh_pki_export_pubkey_base64(pubKey, &pubB64) == SSH_OK) {
+            size_t typeLen = strlen(keyType);
+            size_t pubLen = strlen(pubB64);
+            size_t lineLen = typeLen + 1 + pubLen;
+            pubLine = (char *)malloc(lineLen + 1);
+            if (pubLine != NULL) {
+                memcpy(pubLine, keyType, typeLen);
+                pubLine[typeLen] = ' ';
+                memcpy(pubLine + typeLen + 1, pubB64, pubLen);
+                pubLine[lineLen] = '\0';
+            }
+        }
+    }
+    if (pubB64 != NULL) ssh_string_free_char(pubB64);
+    if (pubKey != NULL) ssh_key_free(pubKey);
+    if (pubLine == NULL) {
+        ssh_string_free_char(privPem);
+        return false;
+    }
+
+    sshKeyPrivPath(keyId, privPath, sizeof(privPath));
+    sshKeyPubPath(keyId, pubPath, sizeof(pubPath));
+    sshFileRemoveIfExists(SSH_KEY_PRIV_TMP_FILE);
+    sshFileRemoveIfExists(SSH_KEY_PUB_TMP_FILE);
+
+    bool ok = sshKeyWriteFile(SSH_KEY_PRIV_TMP_FILE,
+                              (const uint8_t *)privPem, strlen(privPem));
+    if (ok)
+        ok = sshKeyWriteFile(SSH_KEY_PUB_TMP_FILE,
+                             (const uint8_t *)pubLine, strlen(pubLine));
+    if (ok)
+        ok = FFat.rename(SSH_KEY_PRIV_TMP_FILE, privPath);
+    if (ok)
+        ok = FFat.rename(SSH_KEY_PUB_TMP_FILE, pubPath);
+    if (ok) {
+        memcpy(map, sshKeyMapCache, SSH_KEY_MAP_SIZE);
+        sshKeyMapSetBit(map, keyId, true);
+        ok = sshKeyMapSave(map);
+    }
+    if (!ok) {
+        sshFileRemoveIfExists(SSH_KEY_PRIV_TMP_FILE);
+        sshFileRemoveIfExists(SSH_KEY_PUB_TMP_FILE);
+        sshKeyRemovePairFiles(keyId);
+    }
+    free(pubLine);
+    ssh_string_free_char(privPem);
+    return ok;
+}
+
+static byte sshKeyReadTextFile(const char *path, size_t maxLen,
+                               byte errorCode, char **outText) {
+    *outText = NULL;
+    File f = FFat.open(path, "r");
+    if (!f) return errorCode;
+    size_t len = f.size();
+    if (len == 0 || len > maxLen) {
+        f.close();
+        return errorCode;
+    }
+    char *buf = (char *)malloc(len + 1);
+    if (!buf) {
+        f.close();
+        return SSH_ERR_NO_RSS;
+    }
+    size_t rd = f.read((uint8_t *)buf, len);
+    f.close();
+    if (rd != len) {
+        free(buf);
+        return errorCode;
+    }
+    buf[len] = '\0';
+    *outText = buf;
+    return UNAPI_ERR_OK;
+}
+
+static bool sshKeyParsePrivatePem(const char *pem, ssh_key *outKey) {
+    *outKey = NULL;
+    int rc = ssh_pki_import_privkey_base64(pem, NULL, NULL, NULL, outKey);
+    if (rc != SSH_OK || *outKey == NULL) {
+        if (*outKey != NULL) {
+            ssh_key_free(*outKey);
+            *outKey = NULL;
+        }
+        return false;
+    }
+    return true;
+}
+
+static byte sshKeyLoadPrivate(byte keyId, ssh_key *outKey) {
+    *outKey = NULL;
+    char privPath[24];
+    sshKeyPrivPath(keyId, privPath, sizeof(privPath));
+    char *pem = NULL;
+    byte result = sshKeyReadTextFile(privPath, SSH_KEY_IMPORT_BUF_MAX,
+                                     SSH_ERR_NO_KEY, &pem);
+    if (result != UNAPI_ERR_OK)
+        return result;
+    bool ok = sshKeyParsePrivatePem(pem, outKey);
+    free(pem);
+    if (!ok)
+        return SSH_ERR_NO_KEY;
+    return UNAPI_ERR_OK;
+}
+
+static byte sshKeyComputeFingerprint(ssh_key key, byte *fingerprintBuf) {
+    ssh_key pubKey = NULL;
+    if (ssh_pki_export_privkey_to_pubkey(key, &pubKey) != SSH_OK)
+        return SSH_ERR_NO_KEY;
+    unsigned char *hash = NULL;
+    size_t hlen = 0;
+    if (ssh_get_publickey_hash(pubKey, SSH_PUBLICKEY_HASH_SHA256, &hash, &hlen) != SSH_OK) {
+        ssh_key_free(pubKey);
+        return SSH_ERR_NO_KEY;
+    }
+    String b64 = base64::encode(hash, hlen);
+    ssh_clean_pubkey_hash(&hash);
+    ssh_key_free(pubKey);
+    b64.replace("=", "");
+    strcpy((char *)fingerprintBuf, b64.c_str());
+    return UNAPI_ERR_OK;
+}
+
+static void sshEnsureKeyMapExists() {
+    if (!FFat.exists(SSH_KEY_MAP_FILE)) {
+        if (FFat.exists(SSH_KEY_MAP_BAK_FILE))
+            FFat.rename(SSH_KEY_MAP_BAK_FILE, SSH_KEY_MAP_FILE);
+        if (!FFat.exists(SSH_KEY_MAP_FILE)) {
+            uint8_t map[SSH_KEY_MAP_SIZE];
+            memset(map, 0, SSH_KEY_MAP_SIZE);
+            sshKeyMapSave(map);
+        }
+    }
+}
+
+static bool sshInitKeyStore() {
+    if (!FFat.exists(SSH_KEY_MAP_FILE) &&
+        FFat.exists(SSH_KEY_MAP_BAK_FILE))
+        FFat.rename(SSH_KEY_MAP_BAK_FILE, SSH_KEY_MAP_FILE);
+
+    uint8_t map[SSH_KEY_MAP_SIZE];
+    byte status = sshKeyMapReadRaw(map);
+    if (status != SSH_KEY_MAP_OK)
+        return false;
+
+    sshFileRemoveIfExists(SSH_KEY_MAP_BAK_FILE);
+    sshFileRemoveIfExists(SSH_KEY_MAP_TMP_FILE);
+    if (sshKeyMapValidate(map) && !sshKeyMapSave(map))
+        return false;
+
+    memcpy(sshKeyMapCache, map, SSH_KEY_MAP_SIZE);
+
+    if (FFat.exists(SSH_IMPORT_TMP_FILE)) FFat.remove(SSH_IMPORT_TMP_FILE);
+    if (FFat.exists(SSH_KEY_PRIV_TMP_FILE)) FFat.remove(SSH_KEY_PRIV_TMP_FILE);
+    if (FFat.exists(SSH_KEY_PUB_TMP_FILE)) FFat.remove(SSH_KEY_PUB_TMP_FILE);
+    if (FFat.exists(SSH_KEY_PRIV_BAK_FILE)) FFat.remove(SSH_KEY_PRIV_BAK_FILE);
+    if (FFat.exists(SSH_KEY_PUB_BAK_FILE)) FFat.remove(SSH_KEY_PUB_BAK_FILE);
+    if (FFat.exists(SSH_KEY_PRIV_DEL_FILE)) FFat.remove(SSH_KEY_PRIV_DEL_FILE);
+    if (FFat.exists(SSH_KEY_PUB_DEL_FILE)) FFat.remove(SSH_KEY_PUB_DEL_FILE);
+    sshImportActive = false;
+    sshImportKeyId = 0;
+    sshExportCleanup();
+    return true;
+}
+
+static byte sshKeyStoreEnsureInit() {
+    if (sshKeyStoreReady)
+        return UNAPI_ERR_OK;
+    if (!sshInitKeyStore())
+        return SSH_ERR_NO_RSS;
+    sshKeyStoreReady = true;
+    return UNAPI_ERR_OK;
+}
+
+// ======================== Key Management Functions ========================
+
+static byte sshKeyGen(byte keyId) {
+    if (!sshKeyValidId(keyId)) return UNAPI_ERR_INV_PARAM;
+    byte init = sshKeyStoreEnsureInit();
+    if (init != UNAPI_ERR_OK) return init;
+    if (sshImportActive && sshImportKeyId == keyId)
+        return SSH_ERR_BUSY;
+
+    // Replacing a key discards the old one first, even if generation fails.
+    byte clear = sshKeyClearSlotForWrite(keyId);
+    if (clear != UNAPI_ERR_OK) return clear;
+    if (g_exportActive && g_exportKeyId == keyId) sshExportCleanup();
+
+    ssh_key newKey = NULL;
+    if (ssh_pki_generate(SSH_KEYTYPE_ECDSA, 256, &newKey) != SSH_OK)
+        return SSH_ERR_NO_RSS;
+    bool ok = sshKeyStoreNewPair(keyId, newKey);
+    ssh_key_free(newKey);
+    return ok ? UNAPI_ERR_OK : SSH_ERR_NO_RSS;
+}
+
+static byte sshKeyExport(byte keyId, byte what, byte *buf, unsigned int maxSize,
+                         unsigned int *written, byte *lastBlock) {
+    *written = 0;
+    *lastBlock = 0;
+    if (!sshKeyValidId(keyId) || what > 2 || maxSize == 0) {
+        if (g_exportActive) sshExportCleanup();
+        return UNAPI_ERR_INV_PARAM;
+    }
+    byte init = sshKeyStoreEnsureInit();
+    if (init != UNAPI_ERR_OK) {
+        if (g_exportActive) sshExportCleanup();
+        return init;
+    }
+
+    char privPath[24];
+    char pubPath[24];
+    sshKeyPrivPath(keyId, privPath, sizeof(privPath));
+    sshKeyPubPath(keyId, pubPath, sizeof(pubPath));
+
+    if (!g_exportActive) {
+        if (!sshKeyPresent(keyId)) return SSH_ERR_NO_KEY;
+
+        size_t privLen = 0;
+        size_t pubLen = 0;
+        if (what != 1) {
+            File pf = FFat.open(privPath, "r");
+            if (!pf) return SSH_ERR_NO_KEY;
+            privLen = pf.size();
+            pf.close();
+            if (privLen == 0) return SSH_ERR_NO_KEY;
+        }
+        if (what != 0) {
+            File uf = FFat.open(pubPath, "r");
+            if (!uf) return SSH_ERR_NO_KEY;
+            pubLen = uf.size();
+            uf.close();
+            if (pubLen == 0) return SSH_ERR_NO_KEY;
+        }
+
+        g_exportFile = FFat.open((what == 1) ? pubPath : privPath, "r");
+        if (!g_exportFile) return SSH_ERR_NO_KEY;
+
+        g_exportActive = true;
+        g_exportKeyId = keyId;
+        g_exportWhat = what;
+        g_exportPrivLen = privLen;
+        g_exportPubLen = pubLen;
+        g_exportLen = (what == 0) ? privLen :
+                      (what == 1) ? pubLen : (privLen + 1 + pubLen);
+        g_exportOff = 0;
+    } else if (g_exportKeyId != keyId || g_exportWhat != what) {
+        sshExportCleanup();
+        return UNAPI_ERR_INV_PARAM;
+    }
+
+    size_t remaining = g_exportLen - g_exportOff;
+    size_t chunk = (remaining < maxSize) ? remaining : maxSize;
+    size_t produced = 0;
+
+    while (produced < chunk) {
+        if (g_exportWhat == 2 && g_exportOff == g_exportPrivLen) {
+            buf[produced++] = 0;
+            g_exportOff++;
+            g_exportFile.close();
+            g_exportFile = FFat.open(pubPath, "r");
+            if (!g_exportFile) {
+                sshExportCleanup();
+                return SSH_ERR_NO_KEY;
+            }
+            continue;
+        }
+
+        size_t toRead = chunk - produced;
+        if (g_exportWhat == 2) {
+            if (g_exportOff < g_exportPrivLen) {
+                size_t avail = g_exportPrivLen - g_exportOff;
+                if (toRead > avail) toRead = avail;
+            } else {
+                size_t pubOff = g_exportOff - g_exportPrivLen - 1;
+                size_t avail = g_exportPubLen - pubOff;
+                if (toRead > avail) toRead = avail;
+            }
+        }
+        int rd = g_exportFile.read(buf + produced, toRead);
+        if (rd <= 0) {
+            sshExportCleanup();
+            return SSH_ERR_NO_KEY;
+        }
+        produced += (size_t)rd;
+        g_exportOff += (size_t)rd;
+    }
+
+    *written = (unsigned int)produced;
+    *lastBlock = (g_exportOff >= g_exportLen) ? 1 : 0;
+    if (*lastBlock) sshExportCleanup();
+    return UNAPI_ERR_OK;
+}
+
+static byte sshKeyImport(byte keyId, byte flags, byte *data, unsigned int dataLen) {
+    if (!sshKeyValidId(keyId)) {
+        if (sshImportActive && sshImportKeyId != keyId) sshImportCleanup();
+        return UNAPI_ERR_INV_PARAM;
+    }
+    byte init = sshKeyStoreEnsureInit();
+    if (init != UNAPI_ERR_OK) return init;
+    if (sshImportActive && sshImportKeyId != keyId) {
+        sshImportCleanup();
+        return UNAPI_ERR_INV_PARAM;
+    }
+    if (flags & 0xFE) {
+        sshImportCleanup();
+        return UNAPI_ERR_INV_PARAM;
+    }
+    bool lastBlock = (flags & 0x01) != 0;
+
+    if (!sshImportActive) {
+        // Starting an import discards any key already stored at this ID.
+        byte clear = sshKeyClearSlotForWrite(keyId);
+        if (clear != UNAPI_ERR_OK) return clear;
+        if (g_exportActive && g_exportKeyId == keyId) sshExportCleanup();
+        sshFileRemoveIfExists(SSH_IMPORT_TMP_FILE);
+        sshImportActive = true;
+        sshImportKeyId = keyId;
+    }
+
+    File f = FFat.open(SSH_IMPORT_TMP_FILE, FILE_APPEND);
+    if (!f) { sshImportCleanup(); return SSH_ERR_NO_RSS; }
+    size_t written = f.write(data, dataLen);
+    size_t totalSize = f.size();
+    f.close();
+    if (written != dataLen) { sshImportCleanup(); return SSH_ERR_NO_RSS; }
+    if (totalSize > SSH_KEY_IMPORT_BUF_MAX) {
+        sshImportCleanup();
+        return UNAPI_ERR_BUFFER;
+    }
+
+    if (!lastBlock) return UNAPI_ERR_OK;
+
+    if (totalSize == 0) {
+        sshImportCleanup();
+        return SSH_ERR_KEY_INV_DATA;
+    }
+    char *buf = NULL;
+    byte readResult = sshKeyReadTextFile(SSH_IMPORT_TMP_FILE,
+                                         SSH_KEY_IMPORT_BUF_MAX,
+                                         SSH_ERR_NO_RSS, &buf);
+    if (readResult != UNAPI_ERR_OK) {
+        sshImportCleanup();
+        return readResult;
+    }
+
+    ssh_key newKey = NULL;
+    bool parsed = sshKeyParsePrivatePem(buf, &newKey);
+    free(buf);
+    if (!parsed) {
+        sshImportCleanup();
+        return SSH_ERR_KEY_INV_DATA;
+    }
+
+    bool saved = sshKeyStoreNewPair(keyId, newKey);
+    ssh_key_free(newKey);
+    sshImportCleanup();
+    if (!saved) return SSH_ERR_NO_RSS;
+    return UNAPI_ERR_OK;
+}
+
+static byte sshKeyInfo(byte keyId, bool wantFingerprint,
+                       byte *fingerprintBuf, byte *keyStatus) {
+    *keyStatus = 0;
+    if (!sshKeyValidId(keyId)) return UNAPI_ERR_INV_PARAM;
+    byte init = sshKeyStoreEnsureInit();
+    if (init != UNAPI_ERR_OK) return init;
+    bool present = sshKeyPresent(keyId);
+
+    if (!wantFingerprint) {
+        *keyStatus = present ? 1 : 0;
+        return UNAPI_ERR_OK;
+    }
+    if (!present) return SSH_ERR_NO_KEY;
+    if (!fingerprintBuf) return UNAPI_ERR_INV_PARAM;
+
+    ssh_key key = NULL;
+    byte lr = sshKeyLoadPrivate(keyId, &key);
+    if (lr != UNAPI_ERR_OK) return lr;
+    byte fr = sshKeyComputeFingerprint(key, fingerprintBuf);
+    ssh_key_free(key);
+    if (fr != UNAPI_ERR_OK) return fr;
+    *keyStatus = 1;
+    return UNAPI_ERR_OK;
+}
+
+static byte sshKeyMap(byte *buf) {
+    byte init = sshKeyStoreEnsureInit();
+    if (init != UNAPI_ERR_OK) return init;
+    memcpy(buf, sshKeyMapCache, SSH_KEY_MAP_SIZE);
+    return UNAPI_ERR_OK;
+}
+
+static byte sshKeyDelete(byte keyId) {
+    if (!sshKeyValidId(keyId)) return UNAPI_ERR_INV_PARAM;
+    byte init = sshKeyStoreEnsureInit();
+    if (init != UNAPI_ERR_OK) return init;
+    if (!sshKeyPresent(keyId)) return SSH_ERR_NO_KEY;
+
+    uint8_t map[SSH_KEY_MAP_SIZE];
+    memcpy(map, sshKeyMapCache, SSH_KEY_MAP_SIZE);
+    sshKeyMapSetBit(map, keyId, false);
+    if (!sshKeyMapSave(map)) return SSH_ERR_NO_RSS;
+
+    if (g_exportActive && g_exportKeyId == keyId) sshExportCleanup();
+    if (sshImportActive && sshImportKeyId == keyId) sshImportCleanup();
+    sshKeyRemovePairFiles(keyId);
+    return UNAPI_ERR_OK;
 }
 
 // ======================== sshFinishSession ========================
@@ -1457,167 +2529,14 @@ static byte sshFinishSession(byte slot, ssh_session session, ssh_channel channel
     return UNAPI_ERR_OK;
 }
 
-// ======================== Key Management Functions ========================
-
-static byte sshKeyGen() {
-    ssh_key newKey = NULL;
-    if (ssh_pki_generate(SSH_KEYTYPE_ECDSA, 256, &newKey) != SSH_OK)
-        return SSH_ERR_NO_RSS;
-    if (!sshSaveKeyPair(newKey)) {
-        ssh_key_free(newKey);
-        return SSH_ERR_NO_RSS;
-    }
-    if (g_sshKeyPair) ssh_key_free(g_sshKeyPair);
-    g_sshKeyPair = newKey;
-    g_sshKeyLoaded = true;
-    return UNAPI_ERR_OK;
-}
-
-static byte sshKeyExport(byte what, byte *buf, unsigned int maxSize,
-                         unsigned int *written, byte *lastBlock) {
-    if (!g_sshKeyLoaded) return SSH_ERR_NO_KEY;
-    if (what > 2) return UNAPI_ERR_INV_PARAM;
-
-    if (g_exportLen == 0) {
-        // Determine source file and total length on first call
-        const char *path = (what == 0) ? SSH_KEY_PRIV_FILE : SSH_KEY_PUB_FILE;
-        g_exportFile = FFat.open(path, "r");
-        if (!g_exportFile) return SSH_ERR_NO_KEY;
-
-        if (what == 2) {
-            // Both: need combined size of priv + 1 null + pub
-            File privF = FFat.open(SSH_KEY_PRIV_FILE, "r");
-            File pubF  = FFat.open(SSH_KEY_PUB_FILE, "r");
-            if (!privF || !pubF) {
-                if (privF) privF.close();
-                if (pubF)  pubF.close();
-                sshExportCleanup();
-                return SSH_ERR_NO_KEY;
-            }
-            g_exportLen = privF.size() + 1 + pubF.size();
-            privF.close(); pubF.close();
-            // Re-open priv file for reading; pub will be read after priv + null
-            g_exportFile.close();
-            g_exportFile = FFat.open(SSH_KEY_PRIV_FILE, "r");
-        } else {
-            g_exportLen = g_exportFile.size();
-        }
-        g_exportOff = 0;
-    }
-
-    size_t remaining = g_exportLen - g_exportOff;
-    size_t chunk = (remaining < maxSize) ? remaining : maxSize;
-    size_t totalRead = 0;
-
-    // what == 2: first read priv, then a null separator, then pub
-    if (what == 2) {
-        size_t privSize = FFat.open(SSH_KEY_PRIV_FILE, "r").size();
-        if (g_exportOff < privSize) {
-            // Still in private key portion
-            g_exportFile.seek(g_exportOff);
-            int rd = g_exportFile.read(buf, chunk);
-            if (rd > 0) { totalRead = rd; g_exportOff += rd; }
-        } else if (g_exportOff == privSize) {
-            // Write the null separator byte
-            buf[0] = 0;
-            totalRead = 1;
-            g_exportOff++;
-            g_exportFile.close();
-        } else {
-            // Public key portion: offset within pub = g_exportOff - privSize - 1
-            if (!g_exportFile) {
-                g_exportFile = FFat.open(SSH_KEY_PUB_FILE, "r");
-                if (!g_exportFile) { sshExportCleanup(); return SSH_ERR_NO_KEY; }
-            }
-            size_t pubOff = g_exportOff - privSize - 1;
-            g_exportFile.seek(pubOff);
-            int rd = g_exportFile.read(buf, chunk);
-            if (rd > 0) { totalRead = rd; g_exportOff += rd; }
-        }
-    } else {
-        g_exportFile.seek(g_exportOff);
-        int rd = g_exportFile.read(buf, chunk);
-        if (rd > 0) { totalRead = rd; g_exportOff += rd; }
-    }
-
-    *written = (unsigned int)totalRead;
-    *lastBlock = (g_exportOff >= g_exportLen) ? 1 : 0;
-
-    if (*lastBlock) sshExportCleanup();
-    return UNAPI_ERR_OK;
-}
-
-static byte sshKeyImport(byte lastBlock, byte *data, unsigned int dataLen) {
-    // Append this chunk to the temp file
-    File f = FFat.open("/key_import.tmp", FILE_APPEND);
-    if (!f) return SSH_ERR_NO_RSS;
-    size_t written = f.write(data, dataLen);
-    size_t totalSize = f.size();
-    f.close();
-    if (written != dataLen) { sshImportCleanup(); return SSH_ERR_NO_RSS; }
-    if (totalSize > SSH_KEY_IMPORT_BUF_MAX) { sshImportCleanup(); return UNAPI_ERR_BUFFER; }
-
-    if (!lastBlock) return UNAPI_ERR_OK;
-
-    // Final chunk: read entire file into temp buffer, validate, persist
-    File rf = FFat.open("/key_import.tmp", "r");
-    if (!rf) { sshImportCleanup(); return SSH_ERR_NO_RSS; }
-    size_t fileSize = rf.size();
-    if (fileSize == 0) { rf.close(); sshImportCleanup(); return SSH_ERR_KEY_INV_DATA; }
-
-    char *buf = (char*)malloc(fileSize + 1);
-    if (!buf) { rf.close(); sshImportCleanup(); return SSH_ERR_NO_RSS; }
-    size_t rd = rf.read((uint8_t*)buf, fileSize);
-    rf.close();
-    if (rd != fileSize) { free(buf); sshImportCleanup(); return SSH_ERR_NO_RSS; }
-    buf[fileSize] = '\0';
-
-    ssh_key newKey = NULL;
-    int rc = ssh_pki_import_privkey_base64(buf, NULL, NULL, NULL, &newKey);
-    free(buf);
-
-    if (rc != SSH_OK) { sshImportCleanup(); return SSH_ERR_KEY_INV_DATA; }
-
-    if (!sshSaveKeyPair(newKey)) {
-        ssh_key_free(newKey);
-        sshImportCleanup();
-        return SSH_ERR_NO_RSS;
-    }
-    if (g_sshKeyPair) ssh_key_free(g_sshKeyPair);
-    g_sshKeyPair = newKey;
-    g_sshKeyLoaded = true;
-    FFat.remove("/key_import.tmp");
-    return UNAPI_ERR_OK;
-}
-
-static byte sshKeyInfo(byte *fingerprintBuf, byte *keyStatus) {
-    *keyStatus = g_sshKeyLoaded ? 1 : 0;
-    if (!fingerprintBuf || !g_sshKeyLoaded) return UNAPI_ERR_OK;
-
-    ssh_key pubKey = NULL;
-    if (ssh_pki_export_privkey_to_pubkey(g_sshKeyPair, &pubKey) != SSH_OK)
-        return SSH_ERR_NO_KEY;
-    unsigned char *hash = NULL; size_t hlen;
-    if (ssh_get_publickey_hash(pubKey, SSH_PUBLICKEY_HASH_SHA256, &hash, &hlen) != SSH_OK) {
-        ssh_key_free(pubKey);
-        return SSH_ERR_NO_KEY;
-    }
-    String b64 = base64::encode(hash, hlen);
-    ssh_clean_pubkey_hash(&hash);
-    ssh_key_free(pubKey);
-    b64.replace("=", "");
-    strcpy((char*)fingerprintBuf, b64.c_str());
-    return UNAPI_ERR_OK;
-}
-
-static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
+static byte sshOpen(byte keyId, byte *params, unsigned int paramLen, byte *outConnNum) {
   if (paramLen < 8) return UNAPI_ERR_INV_PARAM;
 
   // Parse remote IP
   IPAddress remoteIP(params[0], params[1], params[2], params[3]);
   if (remoteIP == IPAddress(0,0,0,0) || remoteIP == IPAddress(127,0,0,1))
     return UNAPI_ERR_INV_PARAM;
-  if (WiFi.status() != WL_CONNECTED) return UNAPI_ERR_NO_NETWORK;
+  if (!networkIsReady()) return UNAPI_ERR_NO_NETWORK;
 
   // Parse port (LSB first)
   int port = params[4] | (params[5] << 8);
@@ -1665,9 +2584,17 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
     // close the string at the end of the command data instead of reading
     // beyond paramLen.
     if (authOff + authLen == paramLen) {
-      if (paramLen >= MAX_CMD_DATA_LEN) return UNAPI_ERR_INV_PARAM;
+      if (paramLen + 1 >= MAX_CMD_DATA_LEN) return UNAPI_ERR_INV_PARAM;
       params[paramLen] = 0;
     }
+  }
+
+  // Public-key authentication selects the key by ID.
+  if (usePubKey) {
+    if (!sshKeyValidId(keyId)) return UNAPI_ERR_INV_PARAM;
+    byte init = sshKeyStoreEnsureInit();
+    if (init != UNAPI_ERR_OK) return init;
+    if (!sshKeyPresent(keyId)) return SSH_ERR_NO_KEY;
   }
 
   // Reject if another connection is pending host key approval
@@ -1717,11 +2644,13 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
           // Save credentials for SSH_ADD_KNOWN_HOST resume (shared buffer)
           if (usePubKey) {
             sshPendingAuthType[slot] = 1;
+            sshPendingKeyId[slot] = keyId;
             strncpy(sshPendingUser[slot], (const char*)&params[userOff], SSH_CRED_USER_MAX - 1);
             sshPendingUser[slot][SSH_CRED_USER_MAX - 1] = '\0';
             sshPendingSecretLen = 0;
           } else if (!anonymousConnection) {
             sshPendingAuthType[slot] = 0;
+            sshPendingKeyId[slot] = 0;
             strncpy(sshPendingUser[slot], (const char*)&params[userOff], SSH_CRED_USER_MAX - 1);
             sshPendingUser[slot][SSH_CRED_USER_MAX - 1] = '\0';
             unsigned int authDataLen = authLen < SSH_CRED_SECRET_MAX ? authLen : SSH_CRED_SECRET_MAX - 1;
@@ -1730,6 +2659,7 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
             sshPendingSecretLen = authDataLen;
           } else {
             sshPendingAuthType[slot] = 3;
+            sshPendingKeyId[slot] = 0;
             sshPendingUser[slot][0] = '\0';
             sshPendingSecretLen = 0;
           }
@@ -1752,8 +2682,16 @@ static byte sshOpen(byte *params, unsigned int paramLen, byte *outConnNum) {
 
   // Authenticate
   if (usePubKey) {
-    if (!g_sshKeyLoaded) { ssh_disconnect(session); ssh_free(session); return SSH_ERR_NO_KEY; }
-    if (ssh_userauth_publickey(session, NULL, g_sshKeyPair) != SSH_AUTH_SUCCESS) {
+    ssh_key authKey = NULL;
+    byte loadResult = sshKeyLoadPrivate(keyId, &authKey);
+    if (loadResult != UNAPI_ERR_OK) {
+      ssh_disconnect(session);
+      ssh_free(session);
+      return loadResult;
+    }
+    int authResult = ssh_userauth_publickey(session, NULL, authKey);
+    ssh_key_free(authKey);
+    if (authResult != SSH_AUTH_SUCCESS) {
       ssh_disconnect(session);
       ssh_free(session);
       return SSH_ERR_PWD;
@@ -1806,17 +2744,29 @@ static byte sshAddKnownHost(byte connNum) {
   byte authType = sshPendingAuthType[slot];
   ssh_channel channel = NULL;
   byte result;
+  byte failResult = UNAPI_ERR_NO_CONN;
 
   if (authType == 1) {
-    if (!g_sshKeyLoaded) goto fail_cleanup;
-    if (ssh_userauth_publickey(session, NULL, g_sshKeyPair) != SSH_AUTH_SUCCESS)
+    ssh_key authKey = NULL;
+    byte loadResult = sshKeyLoadPrivate(sshPendingKeyId[slot], &authKey);
+    if (loadResult != UNAPI_ERR_OK) {
+      failResult = loadResult;
       goto fail_cleanup;
+    }
+    int authResult = ssh_userauth_publickey(session, NULL, authKey);
+    ssh_key_free(authKey);
+    if (authResult != SSH_AUTH_SUCCESS) {
+      failResult = SSH_ERR_PWD;
+      goto fail_cleanup;
+    }
   } else if (authType == 0) {
     if (ssh_userauth_password(session, NULL, (const char*)sshPendingSecret) != SSH_AUTH_SUCCESS) {
+      failResult = SSH_ERR_PWD;
       goto fail_cleanup;
     }
   } else if (authType == 3) {
     if (ssh_userauth_none(session, "") != SSH_AUTH_SUCCESS) {
+      failResult = SSH_ERR_PWD;
       goto fail_cleanup;
     }
   }
@@ -1825,15 +2775,24 @@ static byte sshAddKnownHost(byte connNum) {
   // need their channel set up now.
   if (subsystem != SSH_SUB_SCP && subsystem != SSH_SUB_SFTP) {
     channel = ssh_channel_new(session);
-    if (channel == NULL) goto fail_cleanup;
-    if (ssh_channel_open_session(channel) != SSH_OK) { ssh_channel_free(channel); goto fail_cleanup; }
+    if (channel == NULL) {
+      failResult = SSH_ERR_NO_RSS;
+      goto fail_cleanup;
+    }
+    if (ssh_channel_open_session(channel) != SSH_OK) {
+      ssh_channel_free(channel);
+      failResult = UNAPI_ERR_NO_CONN;
+      goto fail_cleanup;
+    }
   }
 
   result = sshFinishSession(slot, session, channel);
   if (result == UNAPI_ERR_OK) {
     sshPendingValid[slot] = false;
+    sshPendingKeyId[slot] = 0;
     return UNAPI_ERR_OK;
   }
+  failResult = result;
   goto fail_cleanup;
 
 fail_cleanup:
@@ -1843,7 +2802,8 @@ fail_cleanup:
   sshChannels[slot] = NULL;
   btConnections[slot] = CONN_CLOSED;
   sshPendingValid[slot] = false;
-  return UNAPI_ERR_NO_CONN;
+  sshPendingKeyId[slot] = 0;
+  return failResult;
 }
 
 static byte sshClose(byte connNum) {
@@ -1866,6 +2826,7 @@ static byte sshClose(byte connNum) {
   sshSubsystems[slot] = 0;
   sshPendingHashValid[slot] = false;
   sshPendingValid[slot] = false;
+  sshPendingKeyId[slot] = 0;
   sshPendingSecretLen = 0;
   btConnections[slot] = CONN_CLOSED;
   return UNAPI_ERR_OK;
@@ -3812,14 +4773,11 @@ void received_data_parser () {
               time_t currTime;
               struct tm *currTimeInfo;
 
-              if (!bSNTPOK)
-              {
-                WaitConnectionIfNeeded(true);
-                if (WiFi.status() != WL_CONNECTED)
-                  SendQuickResponse (CUSTOM_F_GET_DATETIME, UNAPI_ERR_NO_NETWORK);
-              }
+              bool netReady = bSNTPOK ? true : WaitConnectionIfNeeded(true);
+              if (!bSNTPOK && !netReady)
+                SendQuickResponse (CUSTOM_F_GET_DATETIME, UNAPI_ERR_NO_NETWORK);
 
-              if ((bSNTPOK)||(WiFi.status() == WL_CONNECTED))
+              if (bSNTPOK || netReady)
               {
                 if (!bSNTPOK)
                   setClock(true);
@@ -4019,6 +4977,8 @@ void received_data_parser () {
            case SSH_KEY_EXPORT:
            case SSH_KEY_IMPORT:
            case SSH_KEY_INFO:
+           case SSH_KEY_MAP:
+           case SSH_KEY_DELETE:
            case SSH_SCP_OPEN:
            case SSH_SCP_READ_DATA:
            case SSH_SCP_WRITE_DATA:
@@ -4206,17 +5166,11 @@ proccesscmd:
           else
           {
             stDeviceConfiguration.uiRadioOffTimer = (unsigned int)(btCommandData[0]*256) + btCommandData[1];
-            if (stDeviceConfiguration.uiRadioOffTimer > 600) //10 minutes top
-              stDeviceConfiguration.uiRadioOffTimer = 600;
-            if ((stDeviceConfiguration.uiRadioOffTimer>0)&&(stDeviceConfiguration.uiRadioOffTimer<30))
-              stDeviceConfiguration.uiRadioOffTimer = 30; //30 seconds at least
-            if (stDeviceConfiguration.uiRadioOffTimer)
-              stDeviceConfiguration.ucAlwaysOn = 0;
-            else
-            {
-              stDeviceConfiguration.ucAlwaysOn = 1;
-              CancelTimeoutCheck();
-            }
+            stDeviceConfiguration.ucAlwaysOn = 0;
+            normalizeRadioConfig();
+            CancelTimeoutCheck();
+            if (!radioAlwaysOn())
+              ScheduleTimeoutCheck();
             saveFileConfig();
             SendQuickResponse(btCommand,UNAPI_ERR_OK);
           }
@@ -4570,13 +5524,13 @@ proccesscmd:
             Serial.write(B00001111); //flags LSB
             Serial.write(B01100111); //flags MSB (bits 8,9,10,13,14)
             Serial.write(4); //Max 4 simultaneous SSH conns
-            Serial.write(4 - checkOpenConnections()); //Free SSH conns
+            Serial.write(4 - poolConnectionCount()); //Free SSH conns
             Serial.write(0x00); //DE LSB = 2048 max data per call
             Serial.write(0x08); //DE MSB = 2048
           }
         break;
         case TCPIP_GET_CAPAB:
-          if ((uiCmdDataLen != 1) || (btCommandData[0]==0) || (btCommandData[0]>4))
+          if ((uiCmdDataLen != 1) || (btCommandData[0] == 0) || (btCommandData[0] > 4))
             SendResponse(btCommand,UNAPI_ERR_INV_PARAM,0,0);
           else
           {
@@ -4625,8 +5579,8 @@ proccesscmd:
                 Serial.write(6);
                 Serial.write(4); //Max 4 simultaneous TCP conns
                 Serial.write(4); //Max 4 simultaneous UDP conns
-                Serial.write(4 - checkOpenConnections()); //Free TCP conns
-                Serial.write(4 - checkOpenConnections()); //Free UDP conns
+                Serial.write(4 - poolConnectionCount()); //Free TCP conns
+                Serial.write(4 - poolConnectionCount()); //Free UDP conns
                 Serial.write(0); //Raw TCP not supported
                 Serial.write(0); //Raw TCP not supported
               break;
@@ -4728,100 +5682,33 @@ proccesscmd:
 
         case TCPIP_DNS_Q_NEW:
           {
-            unsigned char ucIsIp = true;
-            unsigned char ucDirectIp[4];
-            unsigned char *ucDQNstrstr;
-            unsigned int uiDQNi;
             unsigned char ucDQNflags = btCommandData[0];
-            unsigned char ucPoints = 0;
-            if ((uiCmdDataLen < 2)|| (ucDQNflags&0xf8))
-              SendResponse(btCommand,UNAPI_ERR_INV_PARAM,0,0);
+            if ((uiCmdDataLen < 2) || (ucDQNflags & 0xf8))
+              SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
             else
             {
-              btCommandData[uiCmdDataLen]=0; //zero terminate the DNS strings           
-              // Check if it is an IP or something to resolve
-              if (uiCmdDataLen<17) // 123.567.901.345 -> if it is more than 15 bytes long, remember CmdDataLen includes the first byte that is the flag
+              btCommandData[uiCmdDataLen] = 0; // zero terminate the DNS string
+              IPAddress directIp;
+              bool isIp = parseIpv4Literal((const char*)&btCommandData[1], directIp);
+              if ((ucDQNflags & 2) && !isIp)
+                SendResponse(btCommand, UNAPI_ERR_INV_IP, 0, 0);
+              else if (isIp)
               {
-                for (uiDQNi = 1; uiDQNi < uiCmdDataLen; ++uiDQNi)
-                {
-                  if ((btCommandData[uiDQNi]<'0')||(btCommandData[uiDQNi]>'9')) // not a digit
-                  {
-                    if (btCommandData[uiDQNi]=='.')
-                      ++ucPoints;
-                    else
-                    {
-                      ucIsIp = false;
-                      break;
-                    }
-                    if (ucPoints>3)
-                    {
-                      ucIsIp = false;
-                      break;
-                    }
-                  }
-                }
-                if (ucPoints == 3) //ok, if it is a valid IP address, it must have three points, otherwise it is not an IP address
-                {
-                  ucDQNstrstr = &btCommandData[1];
-                  if (atoi((const char*)ucDQNstrstr)<0x100)
-                  {
-                    ucDirectIp[0] = (unsigned char)atoi((const char*)ucDQNstrstr);
-                    ucDQNstrstr = (unsigned char*) strstr ((const char*)ucDQNstrstr,".");
-                    if ((ucDQNstrstr) && (atoi((const char*)&ucDQNstrstr[1])<0x100))
-                    {
-                      ucDirectIp[1] = (unsigned char)atoi((const char*)&ucDQNstrstr[1]);
-                      ++ucDQNstrstr;
-                      ucDQNstrstr = (unsigned char*) strstr ((const char*)ucDQNstrstr,".");
-                      if ((ucDQNstrstr) && (atoi((const char*)&ucDQNstrstr[1])<0x100))
-                      {
-                        ucDirectIp[2] = atoi((const char*)&ucDQNstrstr[1]);
-                        ++ucDQNstrstr;
-                        ucDQNstrstr = (unsigned char*) strstr ((const char*)ucDQNstrstr,".");
-                        if ((ucDQNstrstr) && (atoi((const char*)&ucDQNstrstr[1])<0x100))
-                        {
-                          ucDirectIp[3] = atoi((const char*)&ucDQNstrstr[1]);
-                          ucIsIp = true;
-                        }
-                        else
-                          ucIsIp = false;
-                      }
-                      else
-                        ucIsIp = false;
-                    }
-                    else
-                      ucIsIp = false;
-                  }
-                  else
-                    ucIsIp = false;
-                }
-                else
-                  ucIsIp = false;
+                uint8_t ipBytes[4];
+                ipToBytes(directIp, ipBytes);
+                SendResponse(btCommand, UNAPI_ERR_OK, 4, ipBytes);
               }
               else
-                ucIsIp = false;
-  
-              if ((ucDQNflags&2)&&(!ucIsIp))
-                SendResponse(btCommand,UNAPI_ERR_INV_IP,0,0);
-              else
               {
-                WaitConnectionIfNeeded();
-                if (ucIsIp)
-                  SendResponse(btCommand,UNAPI_ERR_OK,4,&ucDirectIp[0]);
-                else
+                byte result = dnsResolveHost((const char*)&btCommandData[1], DNSQueryIP);
+                if (result == UNAPI_ERR_OK)
                 {
-                  if(WiFi.hostByName((const char*)&btCommandData[1],DNSQueryIP))
-                  {
-                    if (DNSQueryIP == IPAddress(0,0,0,0) || DNSQueryIP == IPAddress(255,255,255,255))
-                      SendResponse(btCommand,UNAPI_ERR_DNS,0,0);
-                    else
-                    {
-                        uint8_t ipBytes[4]; ipToBytes(DNSQueryIP, ipBytes);
-                        SendResponse(btCommand, UNAPI_ERR_OK, 4, ipBytes);
-                    }
-                  }
-                  else
-                    SendResponse(btCommand,UNAPI_ERR_DNS,0,0);
+                  uint8_t ipBytes[4];
+                  ipToBytes(DNSQueryIP, ipBytes);
+                  SendResponse(btCommand, UNAPI_ERR_OK, 4, ipBytes);
                 }
+                else
+                  SendResponse(btCommand, result, 0, 0);
               }
             }
           }
@@ -4833,19 +5720,15 @@ proccesscmd:
           else
           {
             btCommandData[uiCmdDataLen]=0; //zero terminate the DNS strings
-            WaitConnectionIfNeeded();
-            if(WiFi.hostByName((const char*)btCommandData,DNSQueryIP))
+            byte result = dnsResolveHost((const char*)btCommandData, DNSQueryIP);
+            if (result == UNAPI_ERR_OK)
             {
-              if (DNSQueryIP == IPAddress(0,0,0,0) || DNSQueryIP == IPAddress(255,255,255,255))
-                SendResponse(btCommand,UNAPI_ERR_DNS,0,0);
-              else
-              {
-                uint8_t ipBytes[4]; ipToBytes(DNSQueryIP, ipBytes);
-                SendResponse(btCommand, UNAPI_ERR_OK, 4, ipBytes);
-              }
+              uint8_t ipBytes[4];
+              ipToBytes(DNSQueryIP, ipBytes);
+              SendResponse(btCommand, UNAPI_ERR_OK, 4, ipBytes);
             }
             else
-              SendResponse(btCommand,UNAPI_ERR_DNS,0,0);
+              SendResponse(btCommand, result, 0, 0);
           }
         break;
 
@@ -4871,7 +5754,7 @@ proccesscmd:
               ( ((btCMDPassive & 1) == 0) && ( (externalIP[0] | externalIP[1] | externalIP[2] | externalIP[3]) == 0) ) || //Active connection remote IP MUST be other than 0.0.0.0
               ( ((btCMDPassive & 1) == 1) && ( (externalIP[0] | externalIP[1] | externalIP[2] | externalIP[3]) != 0) ) )//Passive connection remote IP MUST be 0.0.0.0
             SendResponse(btCommand,UNAPI_ERR_INV_PARAM,0,0);
-          else if (WiFi.status() != WL_CONNECTED) {
+          else if (!networkIsReady()) {
             SendResponse(btCommand,UNAPI_ERR_NO_NETWORK,0,0);
           }
           else
@@ -4879,7 +5762,7 @@ proccesscmd:
             if (btCMDPassive & 1) 
             {
               //set, so passive connection
-              if (checkOpenConnections()<4) 
+              if (poolConnectionCount()<4) 
               {
                 for (uiForHelper=0;uiForHelper<4;uiForHelper++)
                   if (btConnections[uiForHelper] == CONN_CLOSED)
@@ -4908,7 +5791,7 @@ proccesscmd:
                   // the resident CA cache before checking the post-load floor.
                   bool bValidateCert = (btCMDPassive&8) != 0;
                   bool bHeadroomOk = false;
-                  if (checkOpenConnections()<4)
+                  if (poolConnectionCount()<4)
                   {
                     size_t certReserve = bValidateCert ? getCACertCacheRequiredBytes() : 0;
                     bHeadroomOk = heapHasHeadroom(TLS_MIN_FREE_HEAP + certReserve, TLS_MIN_LARGEST_BLOCK);
@@ -4996,7 +5879,7 @@ proccesscmd:
                 else //regular TCP
                 {
                   //clear, so active connection
-                  if (checkOpenConnections()<4) 
+                  if (poolConnectionCount()<4) 
                   {
                     for (uiForHelper=0;uiForHelper<4;uiForHelper++)
                       if (btConnections[uiForHelper] == CONN_CLOSED)
@@ -5047,13 +5930,13 @@ proccesscmd:
           btCMDBeginRet=0;
           if ((uiCmdDataLen != 3) || (uiCMDLocalPort==0) || ((uiCMDLocalPort>=0xfff0)&&(uiCMDLocalPort!=0xffff)) || (btCMDTransient>1) )
             SendResponse(btCommand,UNAPI_ERR_INV_PARAM,0,0);
-          else if (WiFi.status() != WL_CONNECTED)
+          else if (!networkIsReady())
             SendResponse(btCommand,UNAPI_ERR_NO_NETWORK,0,0);
           else
           {
             if (CheckActiveLocalPort(&uiCMDLocalPort))
             {
-              if (checkOpenConnections()<4)
+              if (poolConnectionCount()<4)
               {
                 for (uiForHelper=0;uiForHelper<4;uiForHelper++)
                   if (btConnections[uiForHelper] == CONN_CLOSED)
@@ -5209,7 +6092,7 @@ proccesscmd:
         case TCPIP_TCP_SEND:
           if ((uiCmdDataLen < 3)||(btCommandData[1]&0xfe)) //only bit 1 is accepted
             SendResponse(btCommand,UNAPI_ERR_NO_CONN,0,0);
-          else if (WiFi.status() != WL_CONNECTED)
+          else if (!networkIsReady())
             SendResponse(btCommand,UNAPI_ERR_NO_NETWORK,0,0);
           else
           {
@@ -5342,7 +6225,16 @@ proccesscmd:
 
         case TCPIP_HTTP_OPEN:
           if (uiCmdDataLen > 0) {
-            btCommandData[uiCmdDataLen] = 0;
+            uint8_t *nul = (uint8_t*)memchr(btCommandData, 0, uiCmdDataLen);
+            if (nul == NULL) {
+              btCommandData[uiCmdDataLen] = 0;
+            } else {
+              unsigned int urlLen = (unsigned int)(nul - btCommandData);
+              if (uiCmdDataLen - urlLen - 1 != 0) {
+                SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+                break;
+              }
+            }
             SendResponse(btCommand, http_open((const char *)btCommandData), 0, 0);
           } else {
             SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
@@ -5412,8 +6304,13 @@ proccesscmd:
 
         case SSH_OPEN:
         {
+          if (uiCmdDataLen < 1) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
           byte connNum;
-          byte result = sshOpen(btCommandData, uiCmdDataLen, &connNum);
+          byte result = sshOpen(btCommandData[0], btCommandData + 1,
+                                uiCmdDataLen - 1, &connNum);
           if (result == UNAPI_ERR_OK) {
             btCommandData[0] = connNum;
             SendResponse(btCommand, result, 1, btCommandData);
@@ -5566,23 +6463,29 @@ proccesscmd:
 
         case SSH_KEY_GEN:
         {
-          byte result = sshKeyGen();
+          if (uiCmdDataLen != 1) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte result = sshKeyGen(btCommandData[0]);
           SendResponse(btCommand, result, 0, 0);
         }
         break;
 
         case SSH_KEY_EXPORT:
         {
-          if (uiCmdDataLen < 3) {
+          if (uiCmdDataLen != 4) {
             SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
             break;
           }
-          byte what = btCommandData[0];                              // B
-          unsigned int maxSize = btCommandData[1] | (btCommandData[2] << 8);  // HL
+          byte keyId = btCommandData[0];
+          byte what = btCommandData[1];
+          unsigned int maxSize = btCommandData[2] | (btCommandData[3] << 8);
           if (maxSize > 2045) maxSize = 2045;
-          unsigned int written;
-          byte lastBlock;
-          byte result = sshKeyExport(what, &btCommandData[3], maxSize, &written, &lastBlock);
+          unsigned int written = 0;
+          byte lastBlock = 0;
+          byte result = sshKeyExport(keyId, what, &btCommandData[3], maxSize,
+                                     &written, &lastBlock);
           if (result == UNAPI_ERR_OK) {
             btCommandData[0] = (byte)(written & 0xFF);
             btCommandData[1] = (byte)((written >> 8) & 0xFF);
@@ -5597,27 +6500,35 @@ proccesscmd:
         case SSH_KEY_IMPORT:
         {
           if (uiCmdDataLen < 4) {
+            sshImportCleanup();
             SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
             break;
           }
-          byte flags = btCommandData[0];                              // C
-          unsigned int dataLen = btCommandData[1] | (btCommandData[2] << 8);  // HL
-          if (dataLen > 2048) dataLen = 2048;
-          if (uiCmdDataLen < 3 + dataLen) {
+          byte keyId = btCommandData[0];
+          byte flags = btCommandData[1];
+          unsigned int dataLen = btCommandData[2] | (btCommandData[3] << 8);
+          if (dataLen > 2048 || uiCmdDataLen != 4 + dataLen) {
+            sshImportCleanup();
             SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
             break;
           }
-          byte lastBlock = (flags & 0x01);
-          byte result = sshKeyImport(lastBlock, btCommandData + 3, dataLen);
+          byte result = sshKeyImport(keyId, flags, btCommandData + 4, dataLen);
           SendResponse(btCommand, result, 0, 0);
         }
         break;
 
         case SSH_KEY_INFO:
         {
-          bool wantFingerprint = (uiCmdDataLen >= 1) && (btCommandData[0] & 0x01);
-          byte keyStatus;
-          byte result = sshKeyInfo(wantFingerprint ? btCommandData + 1 : NULL, &keyStatus);
+          if (uiCmdDataLen != 2 || (btCommandData[1] & 0xFE)) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte keyId = btCommandData[0];
+          bool wantFingerprint = (btCommandData[1] & 0x01) != 0;
+          byte keyStatus = 0;
+          byte result = sshKeyInfo(keyId, wantFingerprint,
+                                   wantFingerprint ? btCommandData + 1 : NULL,
+                                   &keyStatus);
           if (result == UNAPI_ERR_OK) {
             btCommandData[0] = keyStatus;
             unsigned int respLen = 1;
@@ -5628,6 +6539,34 @@ proccesscmd:
           } else {
             SendResponse(btCommand, result, 0, 0);
           }
+        }
+        break;
+
+        case SSH_KEY_MAP:
+        {
+          if (uiCmdDataLen != 0) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          uint8_t keyMap[SSH_KEY_MAP_SIZE];
+          byte result = sshKeyMap(keyMap);
+          if (result == UNAPI_ERR_OK) {
+            memcpy(btCommandData, keyMap, SSH_KEY_MAP_SIZE);
+            SendResponse(btCommand, result, SSH_KEY_MAP_SIZE, btCommandData);
+          } else {
+            SendResponse(btCommand, result, 0, 0);
+          }
+        }
+        break;
+
+        case SSH_KEY_DELETE:
+        {
+          if (uiCmdDataLen != 1) {
+            SendResponse(btCommand, UNAPI_ERR_INV_PARAM, 0, 0);
+            break;
+          }
+          byte result = sshKeyDelete(btCommandData[0]);
+          SendResponse(btCommand, result, 0, 0);
         }
         break;
 
@@ -5899,7 +6838,7 @@ proccesscmd:
       btState = RX_PARSER_IDLE;
       break;
   }
-  if (!stDeviceConfiguration.ucAlwaysOn)
+  if (!radioAlwaysOn())
     ScheduleTimeoutCheck();
 }
 void loop() {
@@ -5907,13 +6846,15 @@ void loop() {
   static wl_status_t lastWiFiStatus = WL_IDLE_STATUS;
 
   wl_status_t stNow = WiFi.status();
-  if ((stNow == WL_CONNECTED) && (lastWiFiStatus != WL_CONNECTED) && !bDNSAutomatic)
-    applyManualDNS(); // DHCP may have overwritten the manual DNS servers
+  if ((stNow == WL_CONNECTED) && (lastWiFiStatus != WL_CONNECTED))
+    reapplyManualDNSIfDrifted(); // DHCP may have overwritten the manual DNS servers
   lastWiFiStatus = stNow;
+  networkWatchdog();
 
   if (bDisableRadioPending) {
     bDisableRadioPending = false;
-    DisableRadio();
+    if (!radioAlwaysOn())
+      DisableRadio();
   }
 
   if (Serial.available())

@@ -1,0 +1,449 @@
+================================================================================
+ ESP32 / ESP8266 UNAPI FIRMWARE - DIRECT SERIAL COMMAND TEST SCRIPT
+================================================================================
+ Local working document, not meant to be committed to the repository.
+
+ Purpose: validate the EEPROM/structure update, the TCPIP_CONFIG_AUTOIP /
+ TCPIP_CONFIG_IP rework, persistence across reboots, the DNS behaviour, the
+ UDP_STATE / UDP_STATEX / UDP_RCV routines, and the SSH commands, using only
+ raw serial commands.
+
+ Tools: HTerm (hex input and hex display) + an optional UDP sender (Packet
+ Sender) or a second ESP module.
+
+ Serial: 859372 baud (ESP8266 default, ESP32-C6 default), 8N1, no flow control.
+ Type the bytes exactly as shown; nothing (no CR/LF) is appended in hex mode.
+ Wait for the complete response before sending the next command.
+
+--------------------------------------------------------------------------------
+ VALUES USED IN THIS SCRIPT
+--------------------------------------------------------------------------------
+ ESP32   DHCP 192.168.0.192 = C0 A8 00 C0   static 192.168.0.10 = C0 A8 00 0A
+ ESP8266 DHCP 192.168.0.149 = C0 A8 00 95   static 192.168.0.11 = C0 A8 00 0B
+ Subnet mask 255.255.255.0  = FF FF FF 00
+ Gateway     192.168.0.1    = C0 A8 00 01
+ Public DNS  8.8.8.8 / 8.8.4.4 = 08 08 08 08 / 08 08 04 04
+ Bogus DNS   192.168.0.240  = C0 A8 00 F0   (used to prove manual DNS works)
+ UDP test port 45000        = C8 AF (LSB MSB)
+ Payload "HELLO"            = 48 45 4C 4C 4F
+
+--------------------------------------------------------------------------------
+ COMMAND REFERENCE (only the commands used here)
+--------------------------------------------------------------------------------
+ Quick commands (1 byte):
+   3F                  Query                 -> "OK" (text)
+   56                  Get version           -> 56 31 30 (ESP32) / 56 31 36 (ESP8266)
+   52                  Reset                 -> "R0", then restarts
+   57                  Warm boot             -> "Ready"
+
+ Regular commands: CMD SIZE_MSB SIZE_LSB DATA...
+ Responses:        CMD ERROR RESP_MSB RESP_LSB DATA...
+
+   02 00 01 ii         GET_IPINFO
+                       ii = 01 local IP, 03 mask, 04 gateway, 05 DNS1, 06 DNS2
+                       -> 02 00 00 04 <ip4>
+   03 00 00            NET_STATE -> 03 00 00 01 ss (00 closed, 01 opening, 02 open)
+   19 00 02 bb cc      CONFIG_AUTOIP
+                       bb = 00 get / 01 set
+                       cc bits: 0 = auto IP+mask+gateway, 1 = auto DNS
+                       supported set values: 00, 01, 03 (02 is rejected!)
+                       Get ignores cc; Get never returns 02
+                       -> 19 00 00 01 cc   (OK) / 19 04 00 00 (INV_PARAM)
+   1A 00 05 ii a b c d CONFIG_IP  (ii as above, 02 peer IP not supported)
+                       -> 1A 00 00 00 (OK) / 1A 04 00 00 (INV_PARAM)
+   06 00 LL name 00    DNS_Q (LL = length including the terminating 00)
+                       -> 06 00 00 04 <ip4> / 06 08 00 00 (DNS error)
+                          / 06 02 00 00 (no network/IP)
+                          / 06 07 00 00 (no DNS server configured)
+   08 00 03 pL pH t    UDP_OPEN (port LSB MSB, t = 0 transient / 1 resident)
+                       -> 08 00 00 01 <conn>
+   09 00 01 conn       UDP_CLOSE -> 09 00 00 00
+   0A 00 01 conn       UDP_STATE -> 0A 00 00 05 <portL><portH><count><sizeL><sizeH>
+                       (count = 0/1, size = oldest datagram, non destructive)
+   D2 00 01 conn       UDP_STATEX (vendor command 210)
+                       -> D2 00 00 09 <count><sizeL><sizeH><senderIp4><sPortL><sPortH>
+                       (non destructive peek, next UDP_RCV returns the same datagram)
+   0C 00 03 conn mL mH UDP_RCV
+                       -> 0C 00 00 NN <senderIp4><sPortL><sPortH><data> (NN = 6 + size)
+                       -> 0C 03 00 00 (no data)
+   0B 00 LL conn ip4 pL pH data    UDP_SEND (LL = 1+4+2+payload)
+                       -> 0B 00 00 00 (OK) / 0B 0E 00 00 (datagram too large)
+
+ Error codes: 00 OK, 02 NO_NETWORK, 03 NO_DATA, 04 INV_PARAM, 07 NO_DNS, 08 DNS,
+              0B NO_CONN, 0E LARGE_DGRAM.
+
+--------------------------------------------------------------------------------
+ ROUND 0 - SANITY (run on each ESP)
+--------------------------------------------------------------------------------
+ 3F              -> 4F 4B ("OK")
+ 56              -> 56 31 30 (ESP32) / 56 31 36 (ESP8266)
+ 02 00 01 01     -> 02 00 00 04 <current local IP>
+ 03 00 00        -> 03 00 00 01 02
+
+--------------------------------------------------------------------------------
+ ROUND 1 - EVERYTHING MANUAL (both ESPs)
+--------------------------------------------------------------------------------
+ Addresses are sent first, while the groups are still automatic (they are
+ stored), then the flag is set: this validates order independence.
+
+ ESP32 (local 192.168.0.10):
+   1A 00 05 01 C0 A8 00 0A    -> 1A 00 00 00
+   1A 00 05 03 FF FF FF 00    -> 1A 00 00 00
+   1A 00 05 04 C0 A8 00 01    -> 1A 00 00 00
+   1A 00 05 05 08 08 08 08    -> 1A 00 00 00
+   1A 00 05 06 08 08 04 04    -> 1A 00 00 00
+   19 00 02 01 00             -> 19 00 00 01 00
+
+ ESP8266 (local 192.168.0.11):
+   1A 00 05 01 C0 A8 00 0B    -> 1A 00 00 00
+   1A 00 05 03 FF FF FF 00    -> 1A 00 00 00
+   1A 00 05 04 C0 A8 00 01    -> 1A 00 00 00
+   1A 00 05 05 08 08 08 08    -> 1A 00 00 00
+   1A 00 05 06 08 08 04 04    -> 1A 00 00 00
+   19 00 02 01 00             -> 19 00 00 01 00
+
+ Verification (each ESP):
+   02 00 01 01 -> 02 00 00 04 C0 A8 00 0A / C0 A8 00 0B
+   02 00 01 03 -> 02 00 00 04 FF FF FF 00
+   02 00 01 04 -> 02 00 00 04 C0 A8 00 01
+   02 00 01 05 -> 02 00 00 04 08 08 08 08
+   02 00 01 06 -> 02 00 00 04 08 08 04 04
+   19 00 02 00 00 -> 19 00 00 01 00
+   03 00 00    -> 03 00 00 01 02
+
+ DNS proof (use names not queried before, the resolver caches answers):
+   06 00 0C 65 78 61 6D 70 6C 65 2E 6F 72 67 00  -> "example.org", must resolve
+   1A 00 05 05 C0 A8 00 F0
+   1A 00 05 06 C0 A8 00 F0
+   06 00 0C 65 78 61 6D 70 6C 65 2E 6E 65 74 00  -> "example.net", MUST FAIL (06 08 00 00)
+   1A 00 05 05 08 08 08 08
+   1A 00 05 06 08 08 04 04
+   06 00 0C 65 78 61 6D 70 6C 65 2E 6E 65 74 00  -> must resolve again
+
+ UDP exchange (manual addresses!):
+   both:  08 00 03 C8 AF 00    -> 08 00 00 01 01
+   ESP32 -> ESP8266 (target .11):
+     0B 00 0C 01 C0 A8 00 0B C8 AF 48 45 4C 4C 4F  -> 0B 00 00 00
+   ESP8266 (receiver):
+     D2 00 01 01 -> D2 00 00 09 01 05 00 C0 A8 00 0A C8 AF
+     0A 00 01 01 -> 0A 00 00 05 C8 AF 01 05 00
+     0C 00 03 01 00 08 -> 0C 00 00 0B C0 A8 00 0A C8 AF 48 45 4C 4C 4F
+     0C 00 03 01 00 08 -> 0C 03 00 00
+   Reverse direction (ESP8266 -> ESP32), target .10:
+     0B 00 0C 01 C0 A8 00 0A C8 AF 48 45 4C 4C 4F
+     Responses on ESP32 show sender C0 A8 00 0B.
+
+ Reboot persistence: 52 -> wait for banner + "Ready", then repeat all the
+ "02 00 01 xx" checks, "19 00 02 00 00" and the UDP exchange.
+
+--------------------------------------------------------------------------------
+ ROUND 2 - UNSUPPORTED COMBINATION (IP manual + DNS automatic)
+--------------------------------------------------------------------------------
+ Run in the current state (manual after Round 1, and again after Rounds 3/4):
+
+   19 00 02 01 02    -> 19 04 00 00     (value 02 rejected: INV_PARAM)
+   19 00 02 00 00    -> 19 00 00 01 xx  (state unchanged: 00/01/03)
+   19 00 02 00 02    -> 19 00 00 01 xx  (Get ignores the C byte)
+   19 00 02 00 FF    -> 19 00 00 01 xx  (Get ignores the C byte)
+
+ Also verify that nothing else changed: 02 00 01 xx and the UDP exchange.
+ Optional: reboot and confirm the flags are still the same.
+
+--------------------------------------------------------------------------------
+ ROUND 3 - IP AUTOMATIC + DNS MANUAL (value 01)
+--------------------------------------------------------------------------------
+ (from state 00: the IP group switches to DHCP, the manual DNS stays)
+
+   19 00 02 01 01    -> 19 00 00 01 01
+   1A 00 05 05 08 08 08 08    -> 1A 00 00 00
+   1A 00 05 06 08 08 04 04    -> 1A 00 00 00
+
+ Verification:
+   02 00 01 01 -> 02 00 00 04 C0 A8 00 C0 / C0 A8 00 95 (DHCP address)
+   02 00 01 05 -> 02 00 00 04 08 08 08 08
+   02 00 01 06 -> 02 00 00 04 08 08 04 04
+   19 00 02 00 00 -> 19 00 00 01 01
+
+ DNS proof (bogus/real, as in Round 1) and UDP exchange (DHCP addresses!):
+   both:  08 00 03 C8 AF 00    -> 08 00 00 01 01
+   ESP32 -> ESP8266 (target .149 = C0 A8 00 95):
+     0B 00 0C 01 C0 A8 00 95 C8 AF 48 45 4C 4C 4F
+   ESP8266 responses show sender C0 A8 00 C0 (ESP32 DHCP address).
+
+ Reboot and repeat the verification.
+
+--------------------------------------------------------------------------------
+ ROUND 4 - EVERYTHING AUTOMATIC (value 03)
+--------------------------------------------------------------------------------
+   19 00 02 01 03    -> 19 00 00 01 03
+
+ The firmware applies a quick Wi-Fi reconnection because the IP group was
+ already automatic (open connections are closed). Wait 2-5 seconds, then:
+
+   03 00 00       -> 03 00 00 01 02
+   02 00 01 01    -> 02 00 00 04 C0 A8 00 C0 / C0 A8 00 95
+   02 00 01 05/06 -> router provided DNS (typically C0 A8 00 01)
+   19 00 02 00 00 -> 19 00 00 01 03
+   06 00 0C 65 78 61 6D 70 6C 65 2E 6F 72 67 00 -> must resolve
+
+ NO reset is required for the DNS values to be updated by DHCP.
+
+   19 00 02 01 02 -> 19 04 00 00   (still rejected from state 03)
+
+ Reboot persistence (optional): 52, wait "Ready", repeat the checks.
+ UDP exchange with DHCP addresses (targets .C0 / .95).
+
+--------------------------------------------------------------------------------
+ UDP_STATE / UDP_STATEX STANDALONE TEST (single ESP + PC UDP sender)
+--------------------------------------------------------------------------------
+ 1. ESP: 08 00 03 C8 AF 00   -> 08 00 00 01 01
+ 2. PC (Packet Sender): UDP to <ESP IP>:45000, payload "HELLO", send.
+ 3. ESP: 0A 00 01 01 -> 0A 00 00 05 C8 AF 01 05 00   (UDP_STATE)
+         0A 00 01 01 -> same response again (repeating is non destructive)
+         D2 00 01 01 -> D2 00 00 09 01 05 00 <PC Ip4> <PC port LSB MSB>
+         D2 00 01 01 -> same response again (still non destructive)
+         0C 00 03 01 00 08 -> 0C 00 00 0B <PC Ip4> <PC port LSB MSB> 48 45 4C 4C 4F
+         0C 00 03 01 00 08 -> 0C 03 00 00
+ 4. Optional: send a second datagram ("BBBBBBBBBB") before step 3 and verify
+    that STATEX/RCV always report the oldest one first.
+
+--------------------------------------------------------------------------------
+ UPGRADE CHECK (optional)
+--------------------------------------------------------------------------------
+ Flash the new firmware over the previous build.
+   - Existing settings (Nagle, radio off timer, auto clock/GMT, baud) must be
+     preserved.
+   - Radio timeout 'T' payload is 16-bit MSB first; 0 = Always On and 'Q'
+     reports a Radio Time-Out of "0".
+   - Flags default to automatic: 19 00 02 00 00 -> 19 00 00 01 03
+   - If the previous build had stored configuration 02 (IP manual + DNS auto),
+     it is normalized to 03 at boot.
+
+--------------------------------------------------------------------------------
+ SSH COMMANDS / KEYBOARD-INTERACTIVE REMOVAL (ESP32 only)
+--------------------------------------------------------------------------------
+ Use a known SSH server. Example server 192.168.0.50:22, user "user",
+ password "pass". The connection number returned is 01 in these examples.
+
+ 1. Capabilities:
+    81 00 01 01 -> 81 00 00 06 0F 67 04 <free> 00 08
+    (LSB 0F = PTY+SFTP+SCP+RAW, MSB 67 = bits 8,9,10,13,14; bits 11,12,15 are clear)
+
+ 2. Open a PTY connection with password auth, flags 00 (key ID byte is
+    present but ignored for password auth):
+    82 00 13 00 C0 A8 00 32 16 00 00 00 75 73 65 72 00 70 61 73 73 00
+    -> 82 00 00 01 01
+
+ 3. Keyboard-interactive is removed:
+    82 00 0E 00 C0 A8 00 32 16 00 00 04 75 73 65 72 00
+    -> 82 01 00 00
+
+ 4. Close:
+    83 00 01 01 -> 83 00 00 00
+
+ 5. SCP file transfer (ESP32, subsystem 02, capability bit 2):
+    Open an SCP session with a key ID byte and subsystem byte 02 in SSH_OPEN
+    (the session only connects and authenticates; no channel is opened until a
+    file is opened).
+    SSH_SCP_OPEN (wire 90): conn, flags, 8-byte file size LE, 2-byte mode LE,
+      zero-terminated path. flags bit0 = 0 send, 1 receive.
+      Receive example path /tmp/a (conn 1, flags 1, size 0, mode 0):
+       90 00 13 01 01 00 00 00 00 00 00 00 00 00 2F 74 6D 70 2F 61 00
+       -> 90 00 00 0A <8-byte actual size LE> <2-byte mode LE>
+      Send uses the exact local size in the parameter block and mode 00 00 for
+      default 0644; the success reply echoes size/mode.
+    SSH_SCP_READ (wire 91): conn + max size LE -> response data bytes; empty
+      payload with error 00 = EOF; error 03 = retry later.
+    SSH_SCP_WRITE (wire 92): conn + data bytes -> 92 00 00 02 <BC LSB MSB>;
+      error 03/0D = retry, 0F = would exceed declared file size.
+    SSH_SCP_CLOSE (wire 93): conn -> 93 00 00 00.  Incomplete transfers return
+      error 8A (138 SSH_ERR_FILE_IO) but release the file and keep the SSH
+      connection usable for another SCP_OPEN or SSH_CLOSE.
+    Remote path quoting is automatic: simple paths are sent unquoted, paths
+    with spaces or harmless punctuation are double-quoted, and exotic paths
+    use POSIX single-quote escaping. Remote path syntax is host-specific
+    (for example /home/user/file on Unix, C:/Temp/file on Windows). For send,
+    the C-record filename uses the component after the last / or \.
+    SCP open errors: 88 (136 FILE_NOT_FOUND), 89 (137 FILE_PERM),
+      8A (138 FILE_IO).
+
+ Notes:
+ - The client sets LANG=C and TERM=cygwin after login. PTY output is passed
+   through unchanged, so MSX2ANSI handles the ANSI/CP437 rendering.
+ - Bit 3 of SSH_OPEN is reserved and ignored.
+ - Keyboard-interactive open (flags bit 2) returns error 1.
+
+ 6. SFTP file, directory and namespace operations (ESP32, subsystem 01,
+    capability bit 1):
+    Open an SFTP session with a key ID byte and subsystem byte 01 in SSH_OPEN.
+    SSH_OPEN only connects and authenticates; the firmware opens the persistent
+    SFTP subsystem channel and runs the SFTP v3 INIT/VERSION handshake before the
+    first SFTP routine (failure returns error 8A). SFTP wire commands are
+    94-9F (148-159). Handles are non-zero bytes shared by files and
+    directories, up to 8 open handles per connection; a ninth returns 7F.
+    SSH_CLOSE releases the SFTP channel and all handles.
+    SSH_SFTP_OPEN (wire 94): conn, flags, 8-byte file size LE, 2-byte mode LE,
+      zero-terminated path. flags bit0 = 0 send / 1 receive; bit1 (send only)
+      = preserve existing file without truncate (create if missing); bits2-7
+      must be zero. Receive example (conn 1, flags 1, size 0, mode 0, /tmp/a):
+        94 00 13 01 01 00 00 00 00 00 00 00 00 00 2F 74 6D 70 2F 61 00
+        -> 94 00 00 0B <handle> <8-byte actual size LE> <2-byte mode LE>
+      Receive fills size/mode from remote FSTAT. Send uses the declared size
+      as final size; mode 0 -> default 0644. On successful close of a send
+      opened with bit1, the remote file is truncated to the declared size.
+    SSH_SFTP_READ (wire 95): conn, handle, max size LE -> response data bytes;
+      empty OK payload = declared EOF; error 03 may be retried. Max 2048/call.
+    SSH_SFTP_WRITE (wire 96): conn, handle, data -> 96 00 00 02 <BC LE>; max
+      2048/call; error 0F = would exceed declared file size (no data written);
+      zero data -> OK BC=0.
+    SSH_SFTP_CLOSE (wire 97): conn, handle -> 97 00 00 00. Must have position
+      equal to declared size, otherwise error 8A (but handle is still
+      released). Preserve send truncates the remote file before closing.
+    SSH_SFTP_SEEK (wire 98): conn, handle, 8-byte absolute offset LE ->
+      98 00 00 00. Offset must be <= declared size; handled in firmware.
+    SSH_SFTP_OPENDIR (wire 99): conn, NUL path -> 99 00 00 01 <handle>.
+    SSH_SFTP_READDIR (wire 9A): conn, handle, max size LE -> entry bytes or
+      empty OK = EOF. Entry: flags(1), type(1), size(8 LE), mode(2 LE),
+      mtime(4 LE), raw NUL name. flags bit0 size, bit1 mode, bit2 mtime;
+      type 0 unknown / 1 file / 2 dir / 3 symlink / 4 other. Max <= 2048.
+      max 0 -> error 04. If entry does not fit: error 0D with 2-byte required
+      size LE; entry stays pending for retry. No full directory pre-list.
+    SSH_SFTP_CLOSEDIR (wire 9B): conn, handle -> 9B 00 00 00; releases handle.
+    SSH_SFTP_MKDIR (wire 9C): conn, mode LE, NUL path -> 9C 00 00 00;
+      mode 0 -> default 0755.
+    SSH_SFTP_RMDIR (wire 9D): conn, NUL path -> 9D 00 00 00.
+    SSH_SFTP_REMOVE (wire 9E): conn, NUL path -> 9E 00 00 00.
+    SSH_SFTP_RENAME (wire 9F): conn, old NUL path, new NUL path -> 9F 00 00 00.
+    SFTP errors: 88=136 FILE_NOT_FOUND, 89=137 FILE_PERM,
+      8A=138 FILE_IO, 7F=127 NO_RSS, 0D=13 BUFFER, 0F=15 INV_OPER.
+
+ 7. Key store and key selection (ESP32, capability bit 10 + bit 14):
+    Key IDs are 0-127 (one byte). Invalid IDs return error 04. Keys are stored
+    in FFat as /ssh_keys.map (16-byte bitmap), /NNN_priv.pem (PEM), and
+    /NNN_pub.pem (OpenSSH public line). Legacy /ssh_key_priv.pem and
+    /ssh_key_pub.pem are ignored; import the old private key into Key 0 after
+    upgrading (SSH_KEY_IMPORT below).
+    - SSH_OPEN (wire 82): first parameter byte is the Key ID for public-key
+      auth (ignored for password/anonymous). The rest is IP(4), port(2 LE),
+      subsystem(1), flags(1), username NUL, optional password NUL. Examples:
+        Public-key SFTP open with Key 0 (IP 192.168.0.50, port 22, user "user",
+        subsystem 01, flags 11 = public key + host verify):
+          82 00 0E 00 C0 A8 00 32 16 00 01 11 75 73 65 72 00
+          -> 82 00 00 01 <conn>; missing key -> 85 (133); rejected -> 81 (129);
+             invalid key ID -> 04.
+      Unknown host (flags bit 4): error 84 (132), response conn + 43-char
+      unpadded Base64 SHA-256 fingerprint + NUL (size 45). SSH_ADD_KNOWN_HOST
+      resumes with the retained Key ID; deleted key -> 85 (133).
+    - SSH_KEY_GEN (wire 8C): 8C 00 01 <id> -> 8C 00 00 00. Generates ECDSA
+      P-256 pair, replacing an occupied ID without warning; 7F (127) failure
+      leaves the old pair unchanged.
+    - SSH_KEY_EXPORT (wire 8D): 8D 00 04 <id> <what> <max LE> ->
+      8D 00 00 <len+3 LE> <BC LE> <last> <data>. what: 0=private PEM,
+      1=public line, 2=private PEM + NUL + public line. max clamped to 2045.
+      Repeat with same id/what until last=01; changing id/what (or invalid
+      selector/max) returns 04 and discards the cursor. Missing key -> 85 (133).
+    - SSH_KEY_IMPORT (wire 8E): 8E 00 <4+len LE> <id> <flags> <len LE> <data>.
+      flags bit0 = last chunk; bits1-7 must be 0. Max 2048 bytes/chunk, 8192
+      accumulated. Changing Key ID mid-import returns 04 and discards the
+      incomplete import. Final invalid key -> 86 (134), with old key unchanged;
+      oversize accumulation -> 0D (13); storage/memory failure -> 7F (127).
+    - SSH_KEY_INFO (wire 8F): 8F 00 02 <id> <wantFp 0/1>.
+      wantFp=0 -> 8F 00 00 01 <status bit0 present>.
+      wantFp=1 present -> 8F 00 00 2D <status 01> <43-char fingerprint> 00.
+      wantFp=1 missing -> 85 (133); bad ID/flags -> 04.
+    - SSH_KEY_MAP (wire A0): A0 00 00 -> A0 00 00 10 <16-byte bitmap>.
+      Byte 0 bit0 = Key 0, byte 15 bit7 = Key 127. Non-empty input -> 04.
+    - SSH_KEY_DELETE (wire A1): A1 00 01 <id> -> A1 00 00 00. Clears map bit
+      and removes both files; missing key -> 85 (133); storage failure -> 7F
+      (127) with key still stored. Already-authenticated sessions stay usable;
+      pending host-key approval returns 85 on SSH_ADD_KNOWN_HOST. Deletes any
+      incomplete import/export state for that ID.
+
+ 7. Device health (quick 'w', free-form text appended):
+    Free_Heap: <bytes> | Max_Block: <bytes>
+    FFAT - Free space: <bytes> Total FFAspace:<bytes>
+    WiFi: <name> (<status>) | On: <0|1> | IP: a.b.c.d | GW: a.b.c.d | DNS1: a.b.c.d | DNS2: a.b.c.d
+    Uptime: <seconds> s | DNS failures: <n> | DNS timeouts: <n> | WiFi recoveries: <n>
+    Last DNS error: <lwIP error> after <milliseconds> ms
+    FILE: <name> SIZE: <bytes> ...
+    DNS commands return 02 when Wi-Fi has no IP, 07 when no DNS server is
+    configured; a failed lookup is retried once and then returns 08. The
+    watchdog reconnects after 15 s without link/IP, 5 s with empty DNS, or a
+    DNS timeout >= 1000 ms when no connections are open (all rate-limited),
+    while radio is on.
+
+--------------------------------------------------------------------------------
+ TLS / SSH COEXISTENCE (ESP32)
+--------------------------------------------------------------------------------
+ TLS and SSH may coexist in the shared four-slot connection pool. Admission is
+ subject to heap gates: TLS requires 106 KiB free heap and 80 KiB largest block
+ (after loading the CA cache for validated TLS); SSH requires 120 KiB free heap
+ and 56 KiB largest block before ssh_new(). Failures return TCP_OPEN error 09
+ or SSH_OPEN error 7F (127). Plain TCP/UDP are unaffected.
+
+--------------------------------------------------------------------------------
+ ESP32 TELEMETRY VENDOR COMMAND (build-time optional: ENABLE_TELEMETRY)
+--------------------------------------------------------------------------------
+ Regular vendor command 211 (D3), no input parameters:
+   D3 00 00
+   -> D3 00 00 3C <60-byte payload>
+   Payload schema 1 (little-endian multi-byte fields):
+      +0  u8  schema = 1
+      +1  u8  flags: bit0 CA cache loaded, bit1 bundle, bit2 HTTP,
+               bit3 HTTP transfer, bit4 WiFi on, bit5 SNTP OK
+      +2  u8  WiFi.status()
+      +3  u8  esp_reset_reason()
+      +4  u32 uptime ms
+      +8  u32 free heap (8-bit)
+      +12 u32 largest free block (8-bit)
+      +16 u32 lifetime minimum free heap
+      +20 u32 allocated bytes
+      +24 u32 allocated blocks
+      +28 u32 free blocks
+      +32 u32 total blocks
+      +36 u32 CA cache size
+      +40 u32 loop stack high-water mark (bytes)
+      +44 4 x u8 connection state slot 1-4
+      +48 4 x u8 slot flags: bit0 open, bit1 client, bit2 server,
+               bit3 SSH session, bit4 SSH channel, bit5 pending approval,
+               bit6 pending hash, bit7 transient
+      +52 u32 free heap (DMA)
+      +56 u32 largest free block (DMA)
+   Error 4 (D3 04 00 00) if input size is not zero.
+
+--------------------------------------------------------------------------------
+ HTTP VENDOR COMMANDS (ESP32) - full details in documentation/HTTP_VENDOR_COMMANDS.md
+--------------------------------------------------------------------------------
+ Capability probe: 01 00 01 80
+   New firmware -> 01 00 00 08 01 07 01 0D 00 08 01 00
+   (version 1, flags 07, codec 01, block log2 0D, max payload 0800, stream 1)
+   Old firmware -> 01 04 00 00 (INV_PARAM); use legacy 200/201/202 only.
+ HTTP_OPEN (200): URL string, optionally followed by 00 + flags byte.
+   flags bit0 = 1 skips TLS certificate validation for https:// URLs.
+   Example HTTP: C8 00 <len> "http://example.com/"
+   Example HTTPS insecure: C8 00 <len> "https://host/" 00 01
+ HTTP_RECEIVE (201): C9 00 01 00 (binary) or C9 00 01 01 (text)
+   Response data ends with C9 03 00 00 (NO_DATA).
+ HTTP_RECEIVE_COMPRESSED (203): CB 00 01 01 (codec 1 = LZ4 8 KB blocks)
+   Response payload chunks are 1..2048 bytes of the compressed stream.
+   Stream ends with end marker; next call returns CB 03 00 00.
+   Error 09 means workspace unavailable and body still untouched; can use 201.
+   Error 0C means the session already locked to the other receive command.
+ HTTP_CLOSE (202): CA 00 00. Idempotent.
+ Mode is exclusive per open session: first 201 or 203 locks it until close/reopen.
+ After heavy HTTP/HTTPS/compressed transfers, send quick 'R' reset before MSX
+ SSH/TLS work to restore fresh heap/largest block; stored config/keys/FFat stay.
+
+--------------------------------------------------------------------------------
+ NOTES
+--------------------------------------------------------------------------------
+ - After changing the address scheme (manual <-> DHCP) close and reopen any
+   UDP connection (09 00 01 01 then 08 00 03 C8 AF 00) and use the peer's new
+   IP address in the UDP_SEND commands.
+ - The resolver caches answers; always use a name that was not queried before
+   when proving that a DNS server is or is not being used.
+ - With a bogus DNS server the query may take several seconds to fail.
+ - 859372 baud may not work on every USB-serial adapter; if HTerm shows
+   garbage, build a test firmware with the Zanoto_Cartridge define (115200) or
+   change the default baud in ESP32BOARDS.h (ESP32).
+================================================================================
